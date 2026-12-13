@@ -571,3 +571,47 @@ RE-SYNCED 2026-10-23 (the Delta filter, and BCJ2 on the way out)
     BUILD\OS2T.C stubs the writer pieces SZARC.C now borrows, and MKTEST
     links LZMAENC.C.  MKOS2 builds, MKTEST passes; not run on OS/2.  The
     whole account is in DU32 BUILD-NOTES.txt, "DELETING FROM AN ARCHIVE".
+
+
+2026-12-06  VERSION 1.1 - FIXES FROM PM-DOS'S REVIEW
+    (This entry said VERSION 1.2 until 2026-12-09.  1.1 had not been
+    released, so Charlie had these fixes go out as part of it, and the
+    About box says 1.1 again.)
+    Eight shared files re-copied (ARCDEFS.H ARCFILE.C CABARC.C DISKARC.C
+    RAR5ARC.C RARARC.C SZARC.C ZIPARC.C); 51 shared files, 0 mismatches with
+    DU32 and with PM-DOS's CMD\XARC\ARC.  What they fix is listed in DU32
+    BUILD-NOTES.txt under the same date: two 7z header overruns, the 7z
+    packed size and memory figure for BCJ2 folders, a 7z delete thrown away
+    for want of memory, disk images written by OS/2 (the EA handle was read
+    as a cluster number - the case that matters most here), a damaged file
+    left behind by a failed solid RAR, and RAR5 and UTF-8 zip names.
+    COMPAT.C: names go through the table of the code page in use instead of
+    Latin-1 (DosQueryCp; the same twelve tables as the DOS build, 437's for
+    any other page; OS/2 2.x has no Unicode calls to ask).  windows.h's
+    comments say so.  RES\XARCHIVE.RC: About box v1.2 (v1.1 again since
+    12-09).  MKOS2 builds clean
+    at -w4 (285,453 bytes, was 281,413 from the same sources before), MKTEST
+    passes; COMPAT.C's conversion was run natively (DosQueryCp stubbed)
+    against Python's code page tables, every page.  Not run on OS/2.
+
+2026-12-06  PASSWORDS THROUGH THE CODE PAGE; CODE PAGES 862 AND 864
+    ARCCRYP.C re-copied (51 shared files, 0 mismatches, PM-DOS's too): a
+    typed password goes into Unicode through MultiByteToWideChar - here
+    COMPAT.C's table of the process's code page - instead of being read as
+    code page 437; RAR5 keys from its UTF-8 (see DU32 BUILD-NOTES.txt, same
+    date, for each format's rule).  COMPAT.C: tables for 862 and 864 too,
+    so all fourteen of MS-DOS 6.22's single-byte pages.  BUILD\OS2T.C stubs
+    MultiByteToWideChar (ARCCRYP.C now calls it); BUILD\MKOS2.CMD's comment
+    on AC_OEM_PASSWORDS says it is no longer consulted.  MKOS2 clean at -w4,
+    286,157 bytes; MKTEST passes; the password forms (UTF-16LE and UTF-8 of
+    a 128-character password, every page) checked natively against Python.
+    An entry field takes accented letters, so on OS/2 they can be typed.
+    Not run on OS/2.
+
+2026-12-07  "WRONG PASSWORD, OR THE ARCHIVE IS DAMAGED."
+    SZARC.C and ARCDEFS.H re-copied (51 shared files, 0 mismatches, PM-DOS's
+    too): a 7z whose encrypted header fails to decode now reports
+    SZ_ERR_PWDAMAGED (17), "Wrong password, or the archive is damaged.",
+    instead of "Corrupt compressed data."; PMMAIN.C's open failure prints
+    ArcErrorText, so the box says the new words with no change here.  MKOS2
+    clean at -w4, 286,233 bytes; MKTEST passes.  Not run on OS/2.

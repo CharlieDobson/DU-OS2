@@ -46,7 +46,7 @@ int    ArcNameVerdict( void )             { return g_verdict; }
 
 int    ArcWantWrite( const char *path )   { (void)path; return 1; }
 int    ArcFlattenPaths( void )            { return 0; }
-int    ArcCheckEntryCount( UInt32 n )     { (void)n; return 1; }
+int    ArcCheckEntryCount( uint32_t n )     { (void)n; return 1; }
 
 /* COMPAT.C cannot be linked either - its calendar half calls DosGetDateTime,
  * which does not exist on this host.  This is the only piece of it SZARC
@@ -73,9 +73,21 @@ int WideCharToMultiByte( unsigned cp, DWORD flags,
     return i + 1;
 }
 
-UInt32 ArcMaxDictSize( void )             { return 32UL * 1024 * 1024; }
-UInt32 ArcMaxBufferSize( void )           { return 32UL * 1024 * 1024; }
-void   SetFileMTime( const char *path, const FILETIME *ft )
+/* ARCCRYP.C widens a password through this (2026-12-06); nothing here has a
+ * password, so it only has to link. */
+int MultiByteToWideChar( unsigned cp, DWORD flags, const char *src, int srcLen,
+                         WCHAR *wdst, int wdstChars )
+{
+    int i, len = ( srcLen < 0 ) ? (int)strlen( src ) + 1 : srcLen;
+    (void)cp; (void)flags;
+    for ( i = 0; i < len && i < wdstChars; i++ )
+    { wdst[i] = (WCHAR)(unsigned char)src[i]; }
+    return i;
+}
+
+uint32_t ArcMaxDictSize( void )             { return 32UL * 1024 * 1024; }
+uint32_t ArcMaxBufferSize( void )           { return 32UL * 1024 * 1024; }
+void     SetFileMTime( const char *path, const FILETIME *ft )
 { (void)path; (void)ft; }
 void   SetFileDosAttr( const char *path, DWORD attr, int isDir )
 { (void)path; (void)attr; (void)isDir; }
@@ -83,16 +95,16 @@ void   SetFileDosAttr( const char *path, DWORD attr, int isDir )
 /* Deleting from a 7z (SzDeleteWrite) borrows the header writer and the BCJ
  * encoder from SZWRITE.C, which drags the whole compressor in, and a scratch
  * file from ARCFILE.C.  Nothing here deletes, so they only have to link. */
-void   HPut( HBuf *h, const void *data, UInt32 n ) { (void)h; (void)data; (void)n; }
-void   HByte( HBuf *h, Byte b )                    { (void)h; (void)b; }
-void   HUInt32( HBuf *h, UInt32 v )                { (void)h; (void)v; }
-void   HNum( HBuf *h, UInt32 v )                   { (void)h; (void)v; }
-void   HBits( HBuf *h, const Byte *bits, UInt32 n ) { (void)h; (void)bits; (void)n; }
-UInt32 BcjEncChunk( BcjEnc *b, Byte *data, UInt32 size )
+void     HPut( HBuf *h, const void *data, uint32_t n ) { (void)h; (void)data; (void)n; }
+void     HByte( HBuf *h, uint8_t b )                    { (void)h; (void)b; }
+void     HUInt32( HBuf *h, uint32_t v )                { (void)h; (void)v; }
+void     HNum( HBuf *h, uint32_t v )                   { (void)h; (void)v; }
+void     HBits( HBuf *h, const uint8_t *bits, uint32_t n ) { (void)h; (void)bits; (void)n; }
+uint32_t BcjEncChunk( BcjEnc *b, uint8_t *data, uint32_t size )
 { (void)b; (void)data; return size; }
-UInt32 SzwDictFor( UInt32 bytes )                  { (void)bytes; return 1UL << 16; }
-FILE  *ArcDelScratch( void )                       { return NULL; }
-void   ArcDelScratchDone( FILE *f )                { (void)f; }
+uint32_t SzwDictFor( uint32_t bytes )                  { (void)bytes; return 1UL << 16; }
+FILE    *ArcDelScratch( void )                       { return NULL; }
+void     ArcDelScratchDone( FILE *f )                { (void)f; }
 
 static int g_fail = 0;
 
@@ -116,9 +128,9 @@ static void CheckPath( const char *destDir, const char *name,
     }
 }
 
-static void CheckDict( UInt32 dict, UInt32 unpack, UInt32 want )
+static void CheckDict( uint32_t dict, uint32_t unpack, uint32_t want )
 {
-    UInt32 got = SzDictCost( dict, unpack );
+    uint32_t got = SzDictCost( dict, unpack );
 
     if ( got == want )
         printf( "  ok    dict=%-10lu unpack=%-10lu -> %lu\n",

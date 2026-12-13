@@ -101,8 +101,8 @@ echo Compiling...
 rem     ARCCRYP/AES/SHA are the decryption layer.  AES.C and SHA.C are verbatim
 rem     copies of NETSPLOR's crypto (S:\CPP\DU32\NSTLS) and are portable C89
 rem     over <string.h>, so they need nothing OS/2-specific.  AC_OEM_PASSWORDS
-rem     selects the codepage-437 reading of a password's high bytes, which is
-rem     what an OS/2 text-mode user's keyboard produces.
+rem     is no longer consulted (2026-12-06): a password now goes through
+rem     COMPAT.C's table of the code page in use, as the names do.
 rem     CABARC/MSLZARC are the cabinet and COMPRESS.EXE (SZDD/KWAJ) backends,
 rem     MSZIPDEC/LZXDEC/QTMDEC the three cabinet decoders.  All shared.
 rem     ARCCOMP/ZIPWRITE/SZWRITE/DEFLENC/LZMAENC are the archive WRITER

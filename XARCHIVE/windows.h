@@ -13,7 +13,8 @@
  * not guessed:
  *
  *      lstrcpyn  lstrcpy  lstrcat  lstrlen  wsprintf
- *      WideCharToMultiByte                (7z stores UTF-16 names)
+ *      WideCharToMultiByte                (Unicode names: 7z, RAR5, CAB, zip)
+ *      MultiByteToWideChar                (names in the 7z and zip it makes)
  *      SystemTimeToFileTime
  *      FileTimeToSystemTime
  *      FileTimeToLocalFileTime
@@ -73,9 +74,13 @@ int  WideCharToMultiByte( unsigned cp, DWORD flags,
                           char *dst, int dstBytes,
                           const char *defChar, int *usedDef );
 
-/* The other way, for the names in a 7z the archive writer makes: each byte
- * becomes the code point of the same value - the exact inverse of the
- * Latin-1 mapping above, so a name goes out and comes back unchanged. */
+/* WideCharToMultiByte above and MultiByteToWideChar below go through the
+ * table of the code page in use (COMPAT.C, chosen by DosQueryCp; 437's for
+ * a page it has no table for), and a character the page has not got becomes
+ * '_'.  MultiByteToWideChar, for the names XArchive stores when it makes an
+ * archive, is the inverse, so a name made from the disk comes back as the
+ * same bytes under the same code page.  cp, flags, defChar and usedDef are
+ * not looked at. */
 int  MultiByteToWideChar( unsigned cp, DWORD flags,
                           const char *src, int srcLen,
                           WCHAR *wdst, int wdstChars );

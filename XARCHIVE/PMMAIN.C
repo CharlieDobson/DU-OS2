@@ -275,11 +275,11 @@ static BOOL CreateDirTree  ( const char *path );
 static void UpdateToolbarState( void );
 static void PopulateList   ( void );
 static int  CompressProgress( void *user, int i, int n, const char *name,
-                              UInt32 doneKB, UInt32 totalKB );
+                              uint32_t doneKB, uint32_t totalKB );
 static void CompressReport ( HWND hwnd, ArcCompJob *j, int rc );
 static void DoCompress     ( HWND hwnd );
 static int  DeleteProgress ( void *user, int fileIndex, int fileCount,
-                             const char *name, UInt32 doneKB, UInt32 totalKB );
+                             const char *name, uint32_t doneKB, uint32_t totalKB );
 static void DeleteOnDone   ( HWND hwnd, int rc );
 MRESULT EXPENTRY CompressDlgProc( HWND, ULONG, MPARAM, MPARAM );
 
@@ -613,7 +613,7 @@ static void PopulateList( void )
     {
         const char *name = ArcEntryName( g_arc, i );
         int         isDir;
-        UInt32      packed;
+        uint32_t    packed;
 
         if ( g_hwndProgress != NULLHANDLE && ( i & 63 ) == 0 )
             ProgressSet( ( (LONG)i * 100 ) / n, name );
@@ -947,7 +947,7 @@ static int ExtractProgress( void *user, int fileIndex, int fileCount,
  * Archive attribute is to come off the files, that is a last part of its
  * own, after the archive is made. */
 static int CompressProgress( void *user, int i, int n, const char *name,
-                             UInt32 doneKB, UInt32 totalKB )
+                             uint32_t doneKB, uint32_t totalKB )
 {
     (void)user;
     if ( n == ARC_COMP_CLEARING )
@@ -971,7 +971,7 @@ static int CompressProgress( void *user, int i, int n, const char *name,
 /* Progress for a delete.  WORKER THREAD.  The bar in kilobytes of work, the
  * line the name of the entry being written (which may be ""). */
 static int DeleteProgress( void *user, int fileIndex, int fileCount,
-                           const char *name, UInt32 doneKB, UInt32 totalKB )
+                           const char *name, uint32_t doneKB, uint32_t totalKB )
 {
     LONG pct = 0;
 
@@ -1987,7 +1987,7 @@ static void DoDelete( HWND hwnd )
     else
     {
         sprintf( msg, "Delete these %s items from %.260s?",
-                 NumFmt( (UInt32)count, num ), FileNamePart( g_arcPath ) );
+                 NumFmt( (uint32_t)count, num ), FileNamePart( g_arcPath ) );
     }
     if ( hasDir ) strcat( msg, "\n\nA folder is deleted with everything in it." );
     if ( SayDelete( hwnd, msg, MB_YESNO | MB_QUERY | MB_DEFBUTTON2 ) != MBID_YES )
@@ -2350,9 +2350,9 @@ static void CompressReport( HWND hwnd, ArcCompJob *j, int rc )
     if ( !j ) return;
     if ( rc == SZ_OK )
     {
-        UInt32 in = ArcCompInBytes( j ), out = ArcCompOutBytes( j );
-        int    pct = in ? (int)( (double)out * 100.0 / (double)in ) : 100;
-        int    skipped = ArcCompSkipped( j );
+        uint32_t in = ArcCompInBytes( j ), out = ArcCompOutBytes( j );
+        int      pct = in ? (int)( (double)out * 100.0 / (double)in ) : 100;
+        int      skipped = ArcCompSkipped( j );
 
         sprintf( msg, "%s holds %d file%s.\n\n%s bytes uncompressed\n"
                       "%s bytes compressed (%d%%).",
@@ -2640,7 +2640,7 @@ MRESULT EXPENTRY CommentDlgProc( HWND hwnd, ULONG msg, MPARAM mp1, MPARAM mp2 )
 /* Show the open archive comment. */
 static void DoComment( HWND hwnd )
 {
-    UInt32 need;
+    uint32_t need;
 
     if ( !g_arc )
     {
@@ -2679,12 +2679,12 @@ static void DoComment( HWND hwnd )
 /* Summarise the open archive and show it in the Info dialog. */
 static void DoInfo( HWND hwnd )
 {
-    int    n, i, fileCount = 0, packedKnown = 0;
-    double totalSize = 0.0, totalPacked = 0.0;
-    char   methods[128];
-    char   szSize[32], szPacked[32], ratioBuf[32], savedBuf[16];
-    char   memLine[96];
-    UInt32 needKB = 0, haveKB = 0;
+    int      n, i, fileCount = 0, packedKnown = 0;
+    double   totalSize = 0.0, totalPacked = 0.0;
+    char     methods[128];
+    char     szSize[32], szPacked[32], ratioBuf[32], savedBuf[16];
+    char     memLine[96];
+    uint32_t needKB = 0, haveKB = 0;
 
     if ( !g_arc )
     {
@@ -2696,7 +2696,7 @@ static void DoInfo( HWND hwnd )
     n = ArcNumEntries( g_arc );
     for ( i = 0; i < n; i++ )
     {
-        UInt32 packed;
+        uint32_t packed;
         if ( ArcEntryIsDir( g_arc, i ) ) continue;
         fileCount++;
         totalSize += (double)ArcEntrySize( g_arc, i );
