@@ -100,6 +100,8 @@ typedef struct {
 struct DeflEnc {
     /* The window and the chains. */
     uint8_t *window;                  /* 2 * WSIZE + MAX_MATCH slack           */
+    unsigned validTop;                /* window[0..validTop) holds this
+                                         stream's bytes; see DeflReset        */
     uint16_t *head;                   /* HASH_SIZE                             */
     uint16_t *prev;                   /* WSIZE                                 */
     unsigned strstart;                /* the next position to be coded         */
@@ -727,6 +729,12 @@ static void Slide( DeflEnc *d )
     unsigned n;
 
     memcpy( d->window, d->window + WSIZE, WSIZE );
+    if ( d->validTop < 2 * WSIZE )
+    {
+        /* What the upper half held past this stream's bytes came down too;
+         * it was zero when DeflReset cleared the whole window. */
+        memset( d->window + d->validTop - WSIZE, 0, 2 * WSIZE - d->validTop );
+    }
     d->matchStart -= WSIZE;
     d->prevMatch  -= WSIZE;
     d->strstart   -= WSIZE;
@@ -746,12 +754,6 @@ static void Slide( DeflEnc *d )
 /*===========================================================================
  * Public
  *===========================================================================*/
-uint32_t DeflMemNeeded( void )
-{
-    return (uint32_t)sizeof( DeflEnc ) + 2 * WSIZE + MAX_MATCH + 8
-         + HASH_SIZE * 2 + WSIZE * 2 + LIT_BUFSIZE * 3 + OUT_BUFSIZE;
-}
-
 int DeflCreate( DeflEnc **out )
 {
     DeflEnc *d;
@@ -775,13 +777,20 @@ int DeflCreate( DeflEnc **out )
     return SZ_OK;
 }
 
+/* Only head[] is cleared.  A chain is entered through head[], and every
+ * position put there had its prev[] slot written by InsertString in the same
+ * stream, so no chain reads a slot this stream did not write (a slot a later
+ * position reused is cut off by LongestMatch's limit, as in zlib).
+ *
+ * The window is not cleared either.  The parse reads past the data only in
+ * DeflFinish, which matches against the MAX_MATCH bytes after the end; those
+ * comparisons choose between equal matches, so they must see what they always
+ * saw - zero where this stream never wrote, which DeflFinish and Slide make
+ * from validTop. */
 void DeflReset( DeflEnc *d, DeflWrite write, void *user )
 {
-    /* The slack past the window is compared against but never coded from;
-     * zeroing it keeps those comparisons deterministic. */
-    memset( d->window, 0, 2 * WSIZE + MAX_MATCH + 8 );
     memset( d->head, 0, HASH_SIZE * sizeof( uint16_t ) );
-    memset( d->prev, 0, WSIZE * sizeof( uint16_t ) );
+    d->validTop = 0;
     d->strstart = 0;
     d->lookahead = 0;
     d->blockStart = 0;
@@ -823,6 +832,10 @@ int DeflFeed( DeflEnc *d, const uint8_t *data, uint32_t len )
         n = ( len < room ) ? (unsigned)len : room;
         memcpy( d->window + d->strstart + d->lookahead, data, n );
         d->lookahead += n;
+        if ( d->validTop < d->strstart + d->lookahead )
+        {
+            d->validTop = d->strstart + d->lookahead;
+        }
         data += n;
         len  -= n;
         Parse( d, 0 );
@@ -832,6 +845,13 @@ int DeflFeed( DeflEnc *d, const uint8_t *data, uint32_t len )
 
 int DeflFinish( DeflEnc *d )
 {
+    unsigned end = d->strstart + d->lookahead;
+
+    /* The bytes past the end that the last matches are compared against. */
+    if ( d->validTop < end + MAX_MATCH + 8 )
+    {
+        memset( d->window + d->validTop, 0, end + MAX_MATCH + 8 - d->validTop );
+    }
     Parse( d, 1 );
     if ( d->matchAvailable )
     {

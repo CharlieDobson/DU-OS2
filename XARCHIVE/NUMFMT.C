@@ -282,19 +282,3 @@ char *NumFmtD( double v, char *buf )
 }
 
 #endif
-
-char *NumFmtRight( uint32_t v, char *buf, int width )
-{
-    char text[NUM_FMT_MAX];
-    int  len, pad, i;
-
-    NumFmt( v, text );
-    len = (int)strlen( text );
-
-    pad = width - len;
-    if ( pad < 0 ) pad = 0;              /* too wide: let the column grow */
-
-    for ( i = 0; i < pad; i++ ) buf[i] = ' ';
-    strcpy( buf + pad, text );
-    return buf;
-}

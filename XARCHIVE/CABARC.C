@@ -32,7 +32,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <direct.h>      /* _mkdir */
 
 #include "cabarc.h"
 #include "mszipdec.h"
@@ -898,52 +897,6 @@ static int CrCopy( CabReader *rd, uint32_t n, FILE *out )
     return SZ_OK;
 }
 
-/*---- Paths -----------------------------------------------------------------*/
-
-/* Create the folders leading to 'path' (not 'path' itself). */
-static void MakeDirs( const char *path )
-{
-    char  buf[SZ_MAX_NAME * 4];
-    char *scan;
-
-    lstrcpyn( buf, path, sizeof( buf ) );
-    scan = buf;
-    if ( scan[0] && scan[1] == ':' ) scan += 2;
-    if ( *scan == '\\' ) scan++;
-    for ( ; *scan; scan++ )
-        if ( *scan == '\\' )
-        {
-            *scan = '\0';
-            _mkdir( buf );
-            *scan = '\\';
-        }
-}
-
-/* destDir\name, the name made safe for the target (see ArcFsName). */
-static void BuildOut( char *dst, int dstSize,
-                      const char *destDir, const char *name )
-{
-    char        fsname[SZ_MAX_NAME];
-    const char *src = fsname;
-    int         len = 0;
-
-    ArcFsName( fsname, sizeof( fsname ), name, 0 );
-    if ( destDir && destDir[0] )
-    {
-        while ( destDir[len] && len < dstSize - 2 )
-        {
-            dst[len] = destDir[len];
-            len++;
-        }
-        /* "C:\" and "C:/" already end in one; doubling it makes a path DOS
-         * reads as a network name (see BuildPath in SZARC.C). */
-        if ( len > 0 && dst[len - 1] != '\\' && dst[len - 1] != '/' )
-            dst[len++] = '\\';
-    }
-    while ( *src && len < dstSize - 1 ) dst[len++] = *src++;
-    dst[len] = '\0';
-}
-
 /*---- Extraction ------------------------------------------------------------*/
 
 /* One file, from wherever the reader is.  Everything before the file's start
@@ -958,7 +911,7 @@ static int CabExtractEntry( CabReader *rd, const CabEntry *ent,
 
     if ( destDir )
     {
-        BuildOut( outPath, sizeof( outPath ), destDir, ent->name );
+        ArcBuildOut( outPath, sizeof( outPath ), destDir, ent->name, 0 );
         if ( ArcNameVerdict() == ARC_NAME_ABORT ) return SZ_ERR_CANCEL;
         if ( ArcNameVerdict() == ARC_NAME_SKIP )  return SZ_OK;
         if ( !ArcWantWrite( outPath ) )           return SZ_OK;
@@ -981,13 +934,13 @@ static int CabExtractEntry( CabReader *rd, const CabEntry *ent,
 
     if ( destDir )
     {
-        MakeDirs( outPath );
+        ArcMakeDirs( outPath, 0 );
         out = fopen( outPath, "wb" );
         if ( !out ) return SZ_ERR_WRITE;
     }
 
     rc = ( ent->size > 0 ) ? CrCopy( rd, ent->size, out ) : SZ_OK;
-    if ( out ) fclose( out );
+    if ( out && fclose( out ) != 0 && rc == SZ_OK ) rc = SZ_ERR_WRITE;
 
     if ( rc == SZ_OK )
     {

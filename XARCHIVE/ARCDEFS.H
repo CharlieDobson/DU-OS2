@@ -297,6 +297,32 @@ void   ArcMemReportKB( uint32_t *sysFreeKB, uint32_t *largestKB, uint32_t *budge
 void ArcFsName( char *dst, int dstSize, const char *name, int isDir );
 void ArcResetNames( void );
 
+/* Little-endian fields, as the formats store their numbers.  The readers
+ * are macros ('p', a byte pointer, is evaluated twice); the writers are
+ * calls, smaller than the stores written out at each of their 40 sites. */
+#define ArcGet16( p )     ( (uint32_t)(p)[0] | ( (uint32_t)(p)[1] << 8 ) )
+#define ArcGet32( p )     ( ArcGet16( p ) | ( ArcGet16( (p) + 2 ) << 16 ) )
+void ArcPut16( uint8_t *p, uint32_t v );
+void ArcPut32( uint8_t *p, uint32_t v );
+
+/* Where an entry goes, for every back end: ArcBuildOut writes destDir\name
+ * into dst with the name through ArcFsName and exactly one separator
+ * between ("C:\" is a whole root).  ArcMakeDirs makes the folders of path:
+ * those in front of its last part, and the last part too if includeLast
+ * (a folder entry). */
+void ArcBuildOut( char *dst, int dstSize,
+                  const char *destDir, const char *name, int isDir );
+void ArcMakeDirs( const char *path, int includeLast );
+
+/* A file name beside target that is not in use yet (prefix: four letters,
+ * as "XDEL"); 0, and dst empty, when there is none to be had. */
+int  ArcTempBeside( const char *target, const char *prefix, char *dst, int size );
+
+/* strcmp with the ASCII letters taken as lower case: at most len characters
+ * (-1: to the end); sepsSame takes '/' and '\\' as one character.  The
+ * three compilers spell stricmp three ways, so the back end has its own. */
+int  ArcNameCmp( const char *a, const char *b, int len, int sepsSame );
+
 /*---- A stored UTF-8 name into the local code page ------------------------- *
  * For the formats that store names in UTF-8: RAR5 always, a cabinet's files
  * with attribute 80h.  'srcLen' bytes of 'src' (RAR5 names are not NUL-ended;
@@ -321,11 +347,12 @@ void ArcUtf8Name( const char *src, int srcLen, char *dst, int dstSize );
  *                   without asking again, so a backend part-way through a
  *                   solid folder unwinds instead of putting the box back up.
  *
- * A backend calls this straight after ArcFsName (in practice after its own
- * BuildOut, which is the only thing that calls ArcFsName) and skips the entry
- * or returns SZ_ERR_CANCEL.  Reading it is optional in the sense that ignoring
- * it gives the old behaviour rather than a crash - but every backend in this
- * tree does read it, and a new one that forgets will recreate the "." bug.
+ * A backend calls this straight after ArcFsName (in practice after
+ * ArcBuildOut, which is the only thing that calls ArcFsName) and skips the
+ * entry or returns SZ_ERR_CANCEL.  Reading it is optional in the sense that
+ * ignoring it gives the old behavior rather than a crash - but every
+ * backend in this tree does read it, and a new one that forgets will
+ * recreate the "." bug.
  *
  * ArcResetNames clears the abort, so the next extraction starts clean.
  *-------------------------------------------------------------------------- */
@@ -414,6 +441,12 @@ int  ArcFlattenPaths( void );
  * The backends give each file they write the attributes the archive
  * recorded (SetFileDosAttr) after its time stamp, so a file that comes out
  * read-only is still one that can be stamped.
+ *
+ * And they take fclose's answer on a file they write: its last bytes are
+ * still in the stream's buffer, so a disk that fills there says so only in
+ * fclose.  A failed fclose is SZ_ERR_WRITE and the file is removed, as for
+ * a failed fwrite; ignored, a small file came out empty and the extraction
+ * said it was done.
  *-------------------------------------------------------------------------- */
 #define ARC_OW_YES     0   /* overwrite this file            */
 #define ARC_OW_NO      1   /* keep this file                 */

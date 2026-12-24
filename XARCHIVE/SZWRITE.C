@@ -59,26 +59,7 @@
 #include "lzmaenc.h"
 #include "platform.h"
 #include "crc32.h"
-
-/*---- Property ids (see SZARC.C) ------------------------------------------- */
-#define k7zEnd                0x00
-#define k7zHeader             0x01
-#define k7zMainStreamsInfo    0x04
-#define k7zFilesInfo          0x05
-#define k7zPackInfo           0x06
-#define k7zUnpackInfo         0x07
-#define k7zSubStreamsInfo     0x08
-#define k7zSize               0x09
-#define k7zCRC                0x0A
-#define k7zFolder             0x0B
-#define k7zCodersUnpackSize   0x0C
-#define k7zNumUnpackStream    0x0D
-#define k7zEmptyStream        0x0E
-#define k7zEmptyFile          0x0F
-#define k7zName               0x11
-#define k7zMTime              0x14
-#define k7zWinAttributes      0x15
-#define k7zEncodedHeader      0x17
+#include "aes.h"       /* AES-256-CBC, for deleting from an encrypted 7z */
 
 #define SZW_MAX_FOLDERS       64
 #define SZW_DICT_MIN          ( (uint32_t)1 << 16 )
@@ -95,8 +76,7 @@ typedef struct {
     uint32_t unpackSize;      /* bytes of file data in the folder            */
     uint32_t dictSize;
     uint32_t numSubs;         /* files that came out with data               */
-    int      lzma2;           /* LZMA2 (the data folders) or LZMA (the header) */
-    uint8_t  props[5];        /* LZMA: all five; LZMA2: the first            */
+    uint8_t  lzProp;          /* LZMA2's property byte                       */
     unsigned delta;           /* CK_DELTA: the frame size                    */
 
     /* BCJ2: three more packed streams follow the main one, in this order. */
@@ -182,17 +162,25 @@ void HBits( HBuf *h, const uint8_t *bits, uint32_t n )
 }
 
 /*===========================================================================
- * BCJ x86, encoding
+ * BCJ x86, both ways
  *
- * The mirror of SZARC.C's BcjX86Chunk with the sign of the address change
- * reversed - Igor Pavlov's public-domain x86 filter.  Returns how many of the
- * bytes are FINISHED; the last few are kept back until the bytes after them
- * arrive, and when the input ends they go out unconverted, as the decoder
- * expects.
+ * Igor Pavlov's public-domain x86 filter; 'encoding' picks the sign of the
+ * address change, the one difference between the two.  SZARC.C decodes
+ * with it.  Returns how many of the bytes are FINISHED; the last few are
+ * kept back until the bytes after them arrive, and when the input ends they
+ * go out unconverted, as the decoder expects.
+ *
+ * The history is aged by the bytes skipped at the end of a call, as it
+ * would have been had the scan gone on into the next: the caller hands
+ * those bytes back at the head of the next buffer, and the scan there
+ * measures its distance from THEM.  Leaving the mask as it was decoded
+ * wrongly whenever an E8/E9 sat in the carried tail - rare at 32 KB a call,
+ * but measured: 3 to 36 wrong bytes per DLL at 517- and 4099-byte calls
+ * (2026-10-06, DU32's TOOLS\BCJTEST.C).
  *===========================================================================*/
 #define Test86MSByte( b )  ( ( ( (b) + 1 ) & 0xFE ) == 0 )
 
-uint32_t BcjEncChunk( BcjEnc *b, uint8_t *data, uint32_t size )
+uint32_t BcjX86Convert( BcjX86 *b, uint8_t *data, uint32_t size, int encoding )
 {
     uint32_t pos = 0, mask = b->mask, lim;
     const uint32_t ip = 5;
@@ -231,14 +219,14 @@ uint32_t BcjEncChunk( BcjEnc *b, uint8_t *data, uint32_t size )
             uint32_t v = ( (uint32_t)data[pos + 4] << 24 ) | ( (uint32_t)data[pos + 3] << 16 ) |
                        ( (uint32_t)data[pos + 2] << 8 ) | (uint32_t)data[pos + 1];
             uint32_t cur = ip + b->base + pos;
-            v += cur;
+            if ( encoding ) v += cur; else v -= cur;
             if ( mask != 0 )
             {
                 unsigned sh = ( mask & 6 ) << 2;
                 if ( Test86MSByte( (uint8_t)( v >> sh ) ) )
                 {
                     v ^= ( ( (uint32_t)0x100 << sh ) - 1 );
-                    v += cur;
+                    if ( encoding ) v += cur; else v -= cur;
                 }
                 mask = 0;
             }
@@ -279,82 +267,22 @@ uint32_t BcjEncChunk( BcjEnc *b, uint8_t *data, uint32_t size )
  * which cannot own an operand, is coded as 0, as the decoder expects one
  * bit for every opcode it meets.
  *
- * The range coder is LZMA's, with the 32-bit 'low' and carry flag of
- * LZMAENC.C, since MSVC 2.2 has no 64-bit integer.  Its first byte is the
- * zero every LZMA stream starts with, and the decoder skips it.
+ * The range coder is LZMAENC.C's (LzmaRcStart, LzmaRcBit, LzmaRcEnd).  Its
+ * first byte is the zero every LZMA stream starts with, and the decoder
+ * skips it.
  *===========================================================================*/
-#define SZW_RC_TOP        ( (uint32_t)1 << 24 )
-#define SZW_RC_BITS       11
-#define SZW_RC_TOTAL      ( 1 << SZW_RC_BITS )
-#define SZW_RC_MOVE       5
+#define SZW_RC_BUF        512    /* the range coder's bytes, a block at a time */
 
 #define Bcj2IsJ( b0, b1 ) ( ( ( (b1) & 0xFE ) == 0xE8 ) || \
                             ( (b0) == 0x0F && ( (b1) & 0xF0 ) == 0x80 ) )
 
-typedef struct {
-    uint32_t low, range;
-    uint32_t carry;
-    uint8_t  cache;
-    uint32_t cacheSize;
-    HBuf    *out;
-} Bcj2Rc;
-
-static void Bcj2RcInit( Bcj2Rc *rc, HBuf *out )
+/* The range coder's bytes go into the RC stream's buffer. */
+static int Bcj2RcWrite( void *user, const uint8_t *data, uint32_t len )
 {
-    rc->low       = 0;
-    rc->range     = 0xFFFFFFFFUL;
-    rc->carry     = 0;
-    rc->cache     = 0;
-    rc->cacheSize = 1;
-    rc->out       = out;
-}
+    HBuf *h = (HBuf *)user;
 
-static void Bcj2RcShiftLow( Bcj2Rc *rc )
-{
-    if ( rc->low < 0xFF000000UL || rc->carry )
-    {
-        uint8_t temp = rc->cache;
-        do {
-            HByte( rc->out, (uint8_t)( temp + (uint8_t)rc->carry ) );
-            temp = 0xFF;
-        } while ( --rc->cacheSize != 0 );
-        rc->cache = (uint8_t)( rc->low >> 24 );
-    }
-    rc->cacheSize++;
-    rc->low = ( rc->low & 0x00FFFFFFUL ) << 8;
-    rc->carry = 0;
-}
-
-static void Bcj2RcBit( Bcj2Rc *rc, uint16_t *prob, unsigned bit )
-{
-    uint32_t p     = *prob;
-    uint32_t bound = ( rc->range >> SZW_RC_BITS ) * p;
-
-    if ( bit == 0 )
-    {
-        rc->range = bound;
-        p += ( SZW_RC_TOTAL - p ) >> SZW_RC_MOVE;
-    }
-    else
-    {
-        uint32_t nl = rc->low + bound;
-        if ( nl < rc->low ) rc->carry = 1;
-        rc->low = nl;
-        rc->range -= bound;
-        p -= p >> SZW_RC_MOVE;
-    }
-    *prob = (uint16_t)p;
-    if ( rc->range < SZW_RC_TOP )
-    {
-        rc->range <<= 8;
-        Bcj2RcShiftLow( rc );
-    }
-}
-
-static void Bcj2RcFlush( Bcj2Rc *rc )
-{
-    int i;
-    for ( i = 0; i < 5; i++ ) Bcj2RcShiftLow( rc );
+    HPut( h, data, len );
+    return !h->failed;
 }
 
 typedef struct {
@@ -366,7 +294,8 @@ typedef struct {
     uint8_t *out;             /* main-stream bytes ready, SZW_BCJ_BUF        */
     uint32_t outN, outPos;
     HBuf     call, jump, rcOut;
-    Bcj2Rc   rc;
+    LzmaRangeEnc rc;
+    uint8_t  rcBuf[SZW_RC_BUF];
     uint16_t probs[2 + 256];  /* Jcc, E9, then E8 by the byte before it      */
 } Bcj2Enc;
 
@@ -385,8 +314,8 @@ static Bcj2Enc *Bcj2EncCreate( void )
         free( b );
         return 0;
     }
-    for ( i = 0; i < 2 + 256; i++ ) b->probs[i] = SZW_RC_TOTAL >> 1;
-    Bcj2RcInit( &b->rc, &b->rcOut );
+    for ( i = 0; i < 2 + 256; i++ ) b->probs[i] = 1024;
+    LzmaRcStart( &b->rc, b->rcBuf, SZW_RC_BUF, Bcj2RcWrite, &b->rcOut );
     return b;
 }
 
@@ -433,7 +362,7 @@ static void Bcj2Process( Bcj2Enc *b )
                 uint32_t dest = b->nowPos + b->inPos + 5 + src;
                 HBuf    *s    = ( c == 0xE8 ) ? &b->call : &b->jump;
 
-                Bcj2RcBit( &b->rc, &b->probs[idx], 1 );
+                LzmaRcBit( &b->rc, &b->probs[idx], 1 );
                 HByte( s, (uint8_t)( dest >> 24 ) );
                 HByte( s, (uint8_t)( dest >> 16 ) );
                 HByte( s, (uint8_t)( dest >> 8 ) );
@@ -443,7 +372,7 @@ static void Bcj2Process( Bcj2Enc *b )
                 continue;
             }
         }
-        Bcj2RcBit( &b->rc, &b->probs[idx], 0 );
+        LzmaRcBit( &b->rc, &b->probs[idx], 0 );
         b->prevByte = c;
         b->inPos++;
     }
@@ -465,20 +394,12 @@ typedef struct {
 
     uint32_t    rawIn;        /* file bytes read, whatever a stage made of them */
 
-    /* BCJ stage, when this is a large executables folder */
-    int         bcj;
-    BcjEnc      bst;
-    uint8_t    *bbuf;
-    uint32_t    bHave, bDone, bPos;
-    int         bEof;
+    /* BCJ stage, when this is a large executables folder, or Delta, when
+     * it is sampled data: RawRead through the filter */
+    SzwFilterIn fin;
 
     /* BCJ2 stage, when this is an executables folder up to SZW_BCJ2_MAX */
     Bcj2Enc    *b2;
-
-    /* Delta stage, when this is a sampled-data folder */
-    unsigned    delta;        /* the frame size, or 0                        */
-    unsigned    dPos;
-    uint8_t     dHist[256];   /* the last frame's bytes, as they were        */
 } FolderReader;
 
 static void FinishFile( FolderReader *r )
@@ -491,10 +412,11 @@ static void FinishFile( FolderReader *r )
     r->j->inBytes += r->cur->realSize;
 }
 
-/* Raw file bytes, the files one after another. */
-static uint32_t RawRead( FolderReader *r, uint8_t *buf, uint32_t len )
+/* Raw file bytes, the files one after another.  'user' is the FolderReader. */
+static uint32_t RawRead( void *user, uint8_t *buf, uint32_t len )
 {
-    ArcCompJob *j = r->j;
+    FolderReader *r = (FolderReader *)user;
+    ArcCompJob   *j = r->j;
 
     for ( ;; )
     {
@@ -574,59 +496,61 @@ static uint32_t Bcj2Read( FolderReader *r, uint8_t *buf, uint32_t len )
     }
 }
 
-/* The Delta filter, in place: each byte minus the byte one frame back. */
-static void DeltaEncodeRun( FolderReader *r, uint8_t *data, uint32_t n )
+/* An encoder's input through the Delta or BCJ filter, or neither.  The
+ * Delta filter: each byte minus the byte one frame back. */
+uint32_t SzwFilterRead( SzwFilterIn *s, uint8_t *buf, uint32_t len )
 {
-    unsigned k = r->dPos, d = r->delta;
-    unsigned i;
+    uint32_t n;
 
-    for ( i = 0; i < n; i++ )
+    if ( s->delta )
     {
-        uint8_t cur = data[i];
-        data[i] = (uint8_t)( cur - r->dHist[k] );
-        r->dHist[k] = cur;
-        if ( ++k == d ) k = 0;
+        unsigned k = s->dPos, d = s->delta;
+        uint32_t i;
+
+        n = s->raw( s->rawUser, buf, len );
+        for ( i = 0; i < n; i++ )
+        {
+            uint8_t cur = buf[i];
+            buf[i] = (uint8_t)( cur - s->dHist[k] );
+            s->dHist[k] = cur;
+            if ( ++k == d ) k = 0;
+        }
+        s->dPos = k;
+        return n;
     }
-    r->dPos = k;
+    if ( !s->bcj ) return s->raw( s->rawUser, buf, len );
+
+    if ( s->bPos == s->bDone )
+    {
+        uint32_t tail = s->bHave - s->bDone;
+        if ( tail ) memmove( s->bbuf, s->bbuf + s->bDone, tail );
+        s->bHave = tail;
+        s->bDone = s->bPos = 0;
+        while ( !s->bEof && s->bHave < s->bbufSize )
+        {
+            uint32_t got = s->raw( s->rawUser, s->bbuf + s->bHave, s->bbufSize - s->bHave );
+            if ( got == 0 ) s->bEof = 1;
+            s->bHave += got;
+        }
+        if ( s->bHave == 0 ) return 0;
+        s->bDone = BcjX86Convert( &s->bst, s->bbuf, s->bHave, 1 );
+        if ( s->bEof ) s->bDone = s->bHave;      /* the tail goes as it is */
+        if ( s->bDone == 0 ) return 0;
+    }
+    n = s->bDone - s->bPos;
+    if ( n > len ) n = len;
+    memcpy( buf, s->bbuf + s->bPos, n );
+    s->bPos += n;
+    return n;
 }
 
 /* What the encoder reads: the raw stream, through this folder's filter. */
 static uint32_t FolderRead( void *user, uint8_t *buf, uint32_t len )
 {
     FolderReader *r = (FolderReader *)user;
-    uint32_t n;
 
-    if ( r->delta )
-    {
-        n = RawRead( r, buf, len );
-        DeltaEncodeRun( r, buf, n );
-        return n;
-    }
-    if ( r->b2 )   return Bcj2Read( r, buf, len );
-    if ( !r->bcj ) return RawRead( r, buf, len );
-
-    if ( r->bPos == r->bDone )
-    {
-        uint32_t tail = r->bHave - r->bDone;
-        if ( tail ) memmove( r->bbuf, r->bbuf + r->bDone, tail );
-        r->bHave = tail;
-        r->bDone = r->bPos = 0;
-        while ( !r->bEof && r->bHave < SZW_BCJ_BUF )
-        {
-            uint32_t got = RawRead( r, r->bbuf + r->bHave, SZW_BCJ_BUF - r->bHave );
-            if ( got == 0 ) r->bEof = 1;
-            r->bHave += got;
-        }
-        if ( r->bHave == 0 ) return 0;
-        r->bDone = BcjEncChunk( &r->bst, r->bbuf, r->bHave );
-        if ( r->bEof ) r->bDone = r->bHave;      /* the tail goes as it is */
-        if ( r->bDone == 0 ) return 0;
-    }
-    n = r->bDone - r->bPos;
-    if ( n > len ) n = len;
-    memcpy( buf, r->bbuf + r->bPos, n );
-    r->bPos += n;
-    return n;
+    if ( r->b2 ) return Bcj2Read( r, buf, len );
+    return SzwFilterRead( &r->fin, buf, len );
 }
 
 static int FileSink( void *user, const uint8_t *data, uint32_t len )
@@ -695,18 +619,6 @@ static const char *ExtOf( const char *rel )
     return dot ? dot + 1 : "";
 }
 
-static int StrICmp( const char *a, const char *b )
-{
-    for ( ;; )
-    {
-        int ca = (unsigned char)*a++, cb = (unsigned char)*b++;
-        if ( ca >= 'A' && ca <= 'Z' ) ca += 32;
-        if ( cb >= 'A' && cb <= 'Z' ) cb += 32;
-        if ( ca != cb ) return ca - cb;
-        if ( !ca ) return 0;
-    }
-}
-
 static int StreamCmp( const void *a, const void *b )
 {
     const CompEntry *x = &g_sj->ents[ *(const uint32_t *)a ];
@@ -715,25 +627,88 @@ static int StreamCmp( const void *a, const void *b )
     if ( x->kind != y->kind ) return (int)x->kind - (int)y->kind;
     if ( x->kind == CK_DELTA && x->delta != y->delta )
         return (int)x->delta - (int)y->delta;
-    c = StrICmp( ExtOf( x->rel ), ExtOf( y->rel ) );
+    c = ArcNameCmp( ExtOf( x->rel ), ExtOf( y->rel ), -1, 0 );
     if ( c ) return c;
-    c = StrICmp( CompStoredName( g_sj, x ), CompStoredName( g_sj, y ) );
+    c = ArcNameCmp( CompStoredName( g_sj, x ), CompStoredName( g_sj, y ), -1, 0 );
     if ( c ) return c;
-    return ( *(const uint32_t *)a < *(const uint32_t *)b ) ? -1 : 1;
+    /* Last the entry numbers, which are different for different entries:
+     * 0 only for an entry against itself, which a qsort may ask about and
+     * must be told is equal (Open Watcom's can loop forever if not). */
+    return ( *(const uint32_t *)a < *(const uint32_t *)b ) ? -1 :
+           ( *(const uint32_t *)a > *(const uint32_t *)b ) ? 1 : 0;
 }
 
 /*===========================================================================
  * The header
  *===========================================================================*/
+
+/* An LZMA coder: 3-byte id, has properties. */
+static void LzmaCoder( HBuf *h, const uint8_t props[5] )
+{
+    HByte( h, 0x23 );
+    HByte( h, 0x03 ); HByte( h, 0x01 ); HByte( h, 0x01 );
+    HNum( h, 5 );
+    HPut( h, props, 5 );
+}
+
+/* AES-256: 4-byte id, has properties. */
+static void AesCoder( HBuf *h, const uint8_t props[SZW_AES_PROPS] )
+{
+    HByte( h, 0x24 );
+    HByte( h, 0x06 ); HByte( h, 0xF1 ); HByte( h, 0x07 ); HByte( h, 0x01 );
+    HNum( h, SZW_AES_PROPS );
+    HPut( h, props, SZW_AES_PROPS );
+}
+
+/* A folder's coders (ARCCOMPI.H): the main coder, then the filter, then
+ * AES, and the bind pairs, (in, out), between: the filter reads the main
+ * coder's output, and the main coder reads what AES decrypts.  The one
+ * input left over - AES's, or the main coder's - is the packed stream. */
+void SzwCoders( HBuf *h, int copy, uint8_t lzProp, int bcj, unsigned delta,
+                const uint8_t *aesProps )
+{
+    uint32_t n = 1 + ( bcj || delta ) + ( aesProps != NULL );
+
+    HNum( h, n );
+    if ( copy )
+    {
+        HByte( h, 0x01 );                 /* Copy: 1-byte id, no properties */
+        HByte( h, 0x00 );
+    }
+    else
+    {
+        HByte( h, 0x21 );                 /* LZMA2: 1-byte id, has properties */
+        HByte( h, 0x21 );
+        HNum( h, 1 );
+        HByte( h, lzProp );
+    }
+    if ( bcj )
+    {
+        HByte( h, 0x04 );                 /* BCJ: 4-byte id, no properties */
+        HByte( h, 0x03 ); HByte( h, 0x03 ); HByte( h, 0x01 ); HByte( h, 0x03 );
+    }
+    else if ( delta )
+    {
+        HByte( h, 0x21 );                 /* Delta: 1-byte id, has properties */
+        HByte( h, 0x03 );
+        HNum( h, 1 );
+        HByte( h, (uint8_t)( delta - 1 ) );
+    }
+    if ( aesProps ) AesCoder( h, aesProps );
+    if ( bcj || delta )
+    {
+        HNum( h, 1 );
+        HNum( h, 0 );
+    }
+    if ( aesProps )
+    {
+        HNum( h, 0 );
+        HNum( h, n - 1 );
+    }
+}
+
 static void WriteCoder( HBuf *h, const SzwFolder *fo )
 {
-    if ( fo->kind == CK_PACKED )
-    {
-        HNum( h, 1 );                     /* one coder: Copy */
-        HByte( h, 0x01 );
-        HByte( h, 0x00 );
-        return;
-    }
     if ( fo->bcj2 )
     {
         /* 7-Zip's own order: the JUMP and CALL coders, the main LZMA2, then
@@ -743,18 +718,12 @@ static void WriteCoder( HBuf *h, const SzwFolder *fo )
          * what feeds what, and the four packed streams follow one another
          * in the archive in the order listed. */
         HNum( h, 4 );
-        HByte( h, 0x23 );                 /* LZMA, 3-byte id, has properties */
-        HByte( h, 0x03 ); HByte( h, 0x01 ); HByte( h, 0x01 );
-        HNum( h, 5 );
-        HPut( h, fo->jumpProps, 5 );
-        HByte( h, 0x23 );
-        HByte( h, 0x03 ); HByte( h, 0x01 ); HByte( h, 0x01 );
-        HNum( h, 5 );
-        HPut( h, fo->callProps, 5 );
+        LzmaCoder( h, fo->jumpProps );
+        LzmaCoder( h, fo->callProps );
         HByte( h, 0x21 );                 /* LZMA2 */
         HByte( h, 0x21 );
         HNum( h, 1 );
-        HByte( h, fo->props[0] );
+        HByte( h, fo->lzProp );
         HByte( h, 0x14 );                 /* BCJ2: 4-byte id, complex        */
         HByte( h, 0x03 ); HByte( h, 0x03 ); HByte( h, 0x01 ); HByte( h, 0x1B );
         HNum( h, 4 );                     /* four in, one out                */
@@ -767,37 +736,8 @@ static void WriteCoder( HBuf *h, const SzwFolder *fo )
         return;
     }
 
-    HNum( h, ( fo->kind == CK_EXE || fo->kind == CK_DELTA ) ? 2 : 1 );
-    if ( fo->lzma2 )
-    {
-        HByte( h, 0x21 );                 /* 1-byte id, has properties */
-        HByte( h, 0x21 );
-        HNum( h, 1 );
-        HByte( h, fo->props[0] );
-    }
-    else
-    {
-        HByte( h, 0x23 );                 /* 3-byte id, has properties */
-        HByte( h, 0x03 ); HByte( h, 0x01 ); HByte( h, 0x01 );
-        HNum( h, 5 );
-        HPut( h, fo->props, 5 );
-    }
-    if ( fo->kind == CK_EXE )
-    {
-        HByte( h, 0x04 );                 /* 4-byte id, simple, no properties */
-        HByte( h, 0x03 ); HByte( h, 0x03 ); HByte( h, 0x01 ); HByte( h, 0x03 );
-        HNum( h, 1 );                     /* bind: BCJ's input ...           */
-        HNum( h, 0 );                     /*     ... is LZMA2's output       */
-    }
-    else if ( fo->kind == CK_DELTA )
-    {
-        HByte( h, 0x21 );                 /* 1-byte id, has properties       */
-        HByte( h, 0x03 );
-        HNum( h, 1 );
-        HByte( h, (uint8_t)( fo->delta - 1 ) );
-        HNum( h, 1 );                     /* bind: Delta's input ...         */
-        HNum( h, 0 );                     /*     ... is LZMA2's output       */
-    }
+    SzwCoders( h, fo->kind == CK_PACKED, fo->lzProp, fo->kind == CK_EXE,
+               fo->kind == CK_DELTA ? fo->delta : 0, NULL );
 }
 
 /* Packed streams a folder puts in the archive. */
@@ -918,9 +858,7 @@ static uint32_t NameBytes( const char *name )
     return (uint32_t)n * 2;
 }
 
-/* Compress the header itself.  Returns the packed bytes in a malloc'd
- * buffer, or NULL when that would not save anything (or memory ran out -
- * either way the plain header is written). */
+/* An encoder's input from memory. */
 typedef struct { const uint8_t *p; uint32_t len, pos; } MemIn;
 
 static uint32_t MemRead( void *user, uint8_t *buf, uint32_t len )
@@ -963,7 +901,7 @@ static int Bcj2Finish( Bcj2Enc *b, FILE *f, SzwFolder *fo )
 {
     int rc;
 
-    Bcj2RcFlush( &b->rc );
+    LzmaRcEnd( &b->rc );
     if ( b->call.failed || b->jump.failed || b->rcOut.failed ) return SZ_ERR_MEMORY;
     if ( fwrite( b->rcOut.p, 1, b->rcOut.len, f ) != b->rcOut.len ) return SZ_ERR_WRITE;
     fo->rcSize  = b->rcOut.len;
@@ -975,11 +913,185 @@ static int Bcj2Finish( Bcj2Enc *b, FILE *f, SzwFolder *fo )
     return rc;
 }
 
-static int MemWrite( void *user, const uint8_t *data, uint32_t len )
+/*===========================================================================
+ * Coder output and the end header, shared with deleting (ARCCOMPI.H)
+ *===========================================================================*/
+void SzwOutAes( SzwOut *o, const uint8_t *rk, const uint8_t props[SZW_AES_PROPS] )
 {
-    HBuf *h = (HBuf *)user;
-    HPut( h, data, len );
-    return !h->failed;
+    o->rk = rk;
+    memcpy( o->iv, props + 2, 16 );
+}
+
+static int OutRaw( SzwOut *o, const uint8_t *data, uint32_t len )
+{
+    o->written += len;
+    if ( o->mem )
+    {
+        HPut( o->mem, data, len );
+        return !o->mem->failed;
+    }
+    return fwrite( data, 1, (size_t)len, o->f ) == (size_t)len;
+}
+
+static void OutBlock( SzwOut *o )
+{
+    unsigned k;
+
+    for ( k = 0; k < 16; k++ ) o->blk[k] ^= o->iv[k];
+    aes_encrypt( o->rk, 14, o->blk, o->blk );
+    memcpy( o->iv, o->blk, 16 );
+    o->have = 0;
+}
+
+int SzwOutPut( void *user, const uint8_t *data, uint32_t len )
+{
+    SzwOut *o = (SzwOut *)user;
+
+    o->plain += len;
+    if ( !o->rk ) return OutRaw( o, data, len );
+    while ( len > 0 )
+    {
+        unsigned take = 16 - o->have;
+        if ( take > len ) take = (unsigned)len;
+        memcpy( o->blk + o->have, data, take );
+        o->have += take;
+        data += take;
+        len  -= take;
+        if ( o->have == 16 )
+        {
+            OutBlock( o );
+            if ( !OutRaw( o, o->blk, 16 ) ) return 0;
+        }
+    }
+    return 1;
+}
+
+/* The last block, padded with zeros as 7-Zip pads it. */
+int SzwOutEnd( SzwOut *o )
+{
+    if ( !o->rk || o->have == 0 ) return 1;
+    memset( o->blk + o->have, 0, 16 - o->have );
+    OutBlock( o );
+    return OutRaw( o, o->blk, 16 );
+}
+
+/* The end header, packed as 7-Zip packs its own, and the 32-byte start
+ * header: signature, version 0.4, its own CRC, then where the end header
+ * is, how long, and its CRC (ARCCOMPI.H). */
+int SzwFinish( FILE *f, long base, const HBuf *h, const uint8_t *rk,
+               const uint8_t *aesProps, long *end )
+{
+    static const uint8_t sig[6] = { 0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C };
+    HBuf           packed, rec;
+    const uint8_t *hdr    = h->p;
+    uint32_t       hdrLen = h->len;
+    long           hdrPos = ftell( f ), at;
+    uint8_t        start[32];
+    int            rc = SZ_OK;
+
+    memset( &packed, 0, sizeof( packed ) );
+    memset( &rec, 0, sizeof( rec ) );
+    if ( hdrPos < 0 ) return SZ_ERR_WRITE;
+
+    if ( hdrLen > 128 || ( hdrLen > 0 && rk ) )
+    {
+        LzmaEncProps p;
+        MemIn        m;
+        SzwOut       o;
+        uint8_t      lzProps[5];
+        uint32_t     inT = 0, outT = 0;
+        int          prc;               /* how the packing itself went */
+
+        memset( &o, 0, sizeof( o ) );
+        o.mem = &packed;
+        if ( rk ) SzwOutAes( &o, rk, aesProps );
+        m.p = h->p; m.len = h->len; m.pos = 0;
+        LzmaEncPropsInit( &p, SzwDictFor( hdrLen ) );
+        LzmaEncPropsBytes( &p, lzProps );
+        prc = LzmaEncode( &p, MemRead, &m, SzwOutPut, &o, 0, 0, &inT, &outT );
+        if ( prc == SZ_OK && !SzwOutEnd( &o ) ) prc = SZ_ERR_MEMORY;
+        if ( packed.failed ) prc = SZ_ERR_MEMORY;  /* puts fail only so */
+
+        /* The packing runs from memory to memory, so it fails only for want
+         * of memory - the encoder alone wants over a megabyte, even for a
+         * small header.  A plain header is then written as it is: the
+         * archive is whole either way, and the work before is not thrown
+         * away over an option.  An encrypted header has to be packed, since
+         * that is how it gets encrypted, so there the failure stands. */
+        if ( prc != SZ_OK && rk ) rc = prc;
+
+        /* Plain, a header has to be worth packing; encrypted, it is packed
+         * whatever the saving. */
+        if ( prc == SZ_OK && ( rk || o.written + 32 < hdrLen ) )
+        {
+            HByte( &rec, k7zEncodedHeader );
+            HByte( &rec, k7zPackInfo );
+            HNum( &rec, (uint32_t)( hdrPos - base - 32 ) );
+            HNum( &rec, 1 );
+            HByte( &rec, k7zSize );
+            HNum( &rec, o.written );
+            HByte( &rec, k7zEnd );
+            HByte( &rec, k7zUnpackInfo );
+            HByte( &rec, k7zFolder );
+            HNum( &rec, 1 );
+            HByte( &rec, 0 );                   /* not external */
+            HNum( &rec, rk ? 2 : 1 );
+            LzmaCoder( &rec, lzProps );
+            if ( rk )
+            {
+                AesCoder( &rec, aesProps );
+                HNum( &rec, 0 );                /* LZMA reads what AES gives */
+                HNum( &rec, 1 );
+            }
+            HByte( &rec, k7zCodersUnpackSize );
+            HNum( &rec, hdrLen );
+            if ( rk ) HNum( &rec, o.plain );
+            HByte( &rec, k7zCRC );
+            HByte( &rec, 1 );
+            HUInt32( &rec, Crc32Calc( h->p, h->len ) );
+            HByte( &rec, k7zEnd );
+            HByte( &rec, k7zEnd );
+            if ( rec.failed ) rc = SZ_ERR_MEMORY;
+            else if ( fwrite( packed.p, 1, packed.len, f ) != packed.len )
+            {
+                rc = SZ_ERR_WRITE;
+            }
+            else
+            {
+                hdrPos = ftell( f );
+                hdr = rec.p;
+                hdrLen = rec.len;
+            }
+        }
+    }
+    if ( rc == SZ_OK && hdrLen && fwrite( hdr, 1, hdrLen, f ) != hdrLen )
+    {
+        rc = SZ_ERR_WRITE;
+    }
+
+    if ( rc == SZ_OK )
+    {
+        at = ftell( f );
+        if ( end ) *end = at;
+        memset( start, 0, 32 );
+        memcpy( start, sig, 6 );
+        start[7] = 4;
+        if ( hdrLen )
+        {
+            ArcPut32( start + 12, (uint32_t)( hdrPos - base - 32 ) );
+            ArcPut32( start + 20, hdrLen );
+            ArcPut32( start + 28, Crc32Calc( hdr, hdrLen ) );
+        }
+        ArcPut32( start + 8, Crc32Calc( start + 12, 20 ) );
+        if ( fseek( f, base, SEEK_SET ) != 0 ||
+             fwrite( start, 1, 32, f ) != 32 || fflush( f ) != 0 )
+        {
+            rc = SZ_ERR_WRITE;
+        }
+    }
+    free( packed.p );
+    free( rec.p );
+    return rc;
 }
 
 /*===========================================================================
@@ -995,7 +1107,6 @@ int SzWriteArchive( ArcCompJob *j, FILE *f )
     uint32_t   nEmpty = 0, nStream = 0, nAll;
     HBuf       h;
     uint8_t    start[32];
-    long       hdrPos;
     uint8_t   *sniff = 0;
 
     memset( &h, 0, sizeof( h ) );
@@ -1004,7 +1115,7 @@ int SzWriteArchive( ArcCompJob *j, FILE *f )
 
     files = (uint32_t *)malloc( ( j->nOrder ? j->nOrder : 1 ) * sizeof( uint32_t ) );
     dirs  = (uint32_t *)malloc( ( j->nOrder ? j->nOrder : 1 ) * sizeof( uint32_t ) );
-    sniff = (uint8_t *)malloc( 16384 );
+    sniff = (uint8_t *)malloc( SNIFF_BYTES );
     if ( !files || !dirs || !sniff ) { rc = SZ_ERR_MEMORY; goto done; }
 
     /*---- Look at each file, and sort them into folders ----------------- */
@@ -1026,7 +1137,7 @@ int SzWriteArchive( ArcCompJob *j, FILE *f )
             s = fopen( path, "rb" );
             if ( s )
             {
-                size_t   got = fread( sniff, 1, 16384, s );
+                size_t   got = fread( sniff, 1, SNIFF_BYTES, s );
                 unsigned frame = 0;
                 e->kind  = (uint8_t)CompSniff( sniff, (uint32_t)got, e->size, &isText, &frame );
                 e->delta = (uint8_t)frame;
@@ -1087,6 +1198,8 @@ int SzWriteArchive( ArcCompJob *j, FILE *f )
         uint32_t     inT = 0, outT = 0;
 
         memset( &r, 0, sizeof( r ) );
+        r.fin.raw     = RawRead;
+        r.fin.rawUser = &r;
         r.j       = j;
         r.files   = files + fo[i].first;
         r.count   = fo[i].count;
@@ -1119,8 +1232,7 @@ int SzWriteArchive( ArcCompJob *j, FILE *f )
             fo[i].dictSize = SzwDictFor( fo[i].planned );
             if ( fo[i].dictSize > j->dictSize ) j->dictSize = fo[i].dictSize;
             LzmaEncPropsInit( &p, fo[i].dictSize );
-            fo[i].lzma2    = 1;
-            fo[i].props[0] = Lzma2EncPropByte( &p );
+            fo[i].lzProp   = Lzma2EncPropByte( &p );
             fo[i].bcj2     = ( fo[i].kind == CK_EXE && fo[i].planned <= SZW_BCJ2_MAX );
             if ( fo[i].bcj2 )
             {
@@ -1129,16 +1241,17 @@ int SzWriteArchive( ArcCompJob *j, FILE *f )
             }
             else if ( fo[i].kind == CK_EXE )
             {
-                r.bcj  = 1;
-                r.bbuf = (uint8_t *)malloc( SZW_BCJ_BUF );
-                if ( !r.bbuf ) { rc = SZ_ERR_MEMORY; break; }
+                r.fin.bcj      = 1;
+                r.fin.bbufSize = SZW_BCJ_BUF;
+                r.fin.bbuf     = (uint8_t *)malloc( SZW_BCJ_BUF );
+                if ( !r.fin.bbuf ) { rc = SZ_ERR_MEMORY; break; }
             }
             else if ( fo[i].kind == CK_DELTA )
-                r.delta = fo[i].delta;            /* dHist and dPos are 0 */
+                r.fin.delta = fo[i].delta;        /* dHist and dPos are 0 */
             ep.j = j;
             ep.r = &r;
             rc = Lzma2Encode( &p, FolderRead, &r, FileSink, f, EncProgress, &ep, &inT, &outT );
-            free( r.bbuf );
+            free( r.fin.bbuf );
             if ( r.b2 )
             {
                 /* The main stream is down; now the three cut out of it.
@@ -1276,76 +1389,14 @@ int SzWriteArchive( ArcCompJob *j, FILE *f )
     }
     if ( h.failed ) { rc = SZ_ERR_MEMORY; goto done; }
 
-    /* Pack the header when that saves anything: 7-Zip's default, and a
-     * big saving for an archive of many small files (UTF-16 names). */
-    hdrPos = ftell( f );
+    /* The header after the packed streams, packed itself when that saves
+     * anything: 7-Zip's default, and a big saving for an archive of many
+     * small files (UTF-16 names). */
     {
-        HBuf     packed, shdr;
-        uint8_t *hdr = h.p;
-        uint32_t hdrLen = h.len, hdrCrc = Crc32Calc( h.p, h.len );
+        long end = 0;
 
-        memset( &packed, 0, sizeof( packed ) );
-        memset( &shdr, 0, sizeof( shdr ) );
-        if ( hdrLen > 128 )
-        {
-            LzmaEncProps p;
-            MemIn        m;
-            SzwFolder    hf;
-            uint32_t     inT, outT;
-
-            memset( &hf, 0, sizeof( hf ) );
-            m.p = h.p; m.len = h.len; m.pos = 0;
-            hf.dictSize = SzwDictFor( hdrLen );
-            LzmaEncPropsInit( &p, hf.dictSize );
-            LzmaEncPropsBytes( &p, hf.props );
-            if ( LzmaEncode( &p, MemRead, &m, MemWrite, &packed, 0, 0, &inT, &outT ) == SZ_OK &&
-                 !packed.failed && outT + 32 < hdrLen )
-            {
-                hf.kind = CK_DATA;
-                hf.packSize = outT;
-                hf.unpackSize = hdrLen;
-                HByte( &shdr, k7zEncodedHeader );
-                WriteStreamsInfo( &shdr, (uint32_t)( hdrPos - 32 ), &hf, 1, 0, j, files, &hdrCrc );
-                if ( !shdr.failed &&
-                     fwrite( packed.p, 1, packed.len, f ) == packed.len )
-                {
-                    hdrPos = ftell( f );
-                    hdr = shdr.p;
-                    hdrLen = shdr.len;
-                }
-                else
-                    rc = SZ_ERR_WRITE;
-            }
-        }
-        if ( rc == SZ_OK && fwrite( hdr, 1, hdrLen, f ) != hdrLen ) rc = SZ_ERR_WRITE;
-
-        if ( rc == SZ_OK )
-        {
-            uint32_t nextOff = (uint32_t)( hdrPos - 32 );
-            uint32_t nextCrc = Crc32Calc( hdr, hdrLen );
-            start[0] = 0x37; start[1] = 0x7A; start[2] = 0xBC;
-            start[3] = 0xAF; start[4] = 0x27; start[5] = 0x1C;
-            start[6] = 0;    start[7] = 4;
-            start[12] = (uint8_t)nextOff;          start[13] = (uint8_t)( nextOff >> 8 );
-            start[14] = (uint8_t)( nextOff >> 16 ); start[15] = (uint8_t)( nextOff >> 24 );
-            memset( start + 16, 0, 4 );
-            start[20] = (uint8_t)hdrLen;          start[21] = (uint8_t)( hdrLen >> 8 );
-            start[22] = (uint8_t)( hdrLen >> 16 ); start[23] = (uint8_t)( hdrLen >> 24 );
-            memset( start + 24, 0, 4 );
-            start[28] = (uint8_t)nextCrc;          start[29] = (uint8_t)( nextCrc >> 8 );
-            start[30] = (uint8_t)( nextCrc >> 16 ); start[31] = (uint8_t)( nextCrc >> 24 );
-            {
-                uint32_t sc = Crc32Calc( start + 12, 20 );
-                start[8]  = (uint8_t)sc;          start[9]  = (uint8_t)( sc >> 8 );
-                start[10] = (uint8_t)( sc >> 16 ); start[11] = (uint8_t)( sc >> 24 );
-            }
-            j->outBytes = (uint32_t)ftell( f );
-            if ( fseek( f, 0, SEEK_SET ) != 0 || fwrite( start, 1, 32, f ) != 32 ||
-                 fflush( f ) != 0 )
-                rc = SZ_ERR_WRITE;
-        }
-        free( packed.p );
-        free( shdr.p );
+        rc = SzwFinish( f, 0, &h, NULL, NULL, &end );
+        if ( rc == SZ_OK ) j->outBytes = (uint32_t)end;
     }
 
 done:

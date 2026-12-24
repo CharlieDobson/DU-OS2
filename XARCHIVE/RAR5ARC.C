@@ -25,11 +25,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <direct.h>      /* _mkdir */
 
 #include "rar5arc.h"
 #include "crc32.h"
-#include "volio.h"      /* volume naming + the one-handle volume set */
+#include "rarcomn.h"    /* the volume set, pieces, delete copier */
 #include "arccryp.h"    /* RAR5 key derivation + AES-256-CBC */
 #include "aes.h"        /* aes_cbc_encrypt, for an -hp main header */
 #include "platform.h"    /* SetFileMTime */
@@ -50,9 +49,6 @@
 /* main-header archive flags */
 #define H5A_VOLUME  0x0001   /* one volume of a set                      */
 #define H5A_VOLNUM  0x0002   /* the volume number follows (absent on #1) */
-
-#define RAR5_MAX_VOLUMES 400
-#define VOL5_PATH_MAX    260
 
 /* file flags */
 #define F5_DIR      0x0001
@@ -188,37 +184,15 @@ typedef struct {
     uint8_t pswCheck[8];
 } Rar5Crypt;
 
-/* One run of an entry's data inside one volume - see the same type in
- * RARARC.C.  RAR5 splits files across volumes exactly as RAR4 does; only the
- * flag encoding differs (SPLIT_BEFORE/AFTER live in the common block header
- * here rather than in the file-header flags). */
-typedef struct {
-    long     off;
-    uint32_t len;
-} Rar5Piece;
-
 struct Rar5Archive {
-    VolFile   *fp;
-    int        numEntries;
-    int        cap;                   /* entries the tables can hold */
+    RarCom     c;                     /* the part RARARC.C has too       */
     uint32_t   arcFlags;              /* the first volume's main header    */
     Rar5Entry *entries;
-    long      *dataOffset;
     Rar5Crypt *crypt;                 /* parallel to entries               */
 
-    /* Multi-volume; volumes is 1 for an ordinary archive. */
-    int        volumes;
-    int        volIncomplete;
-    Rar5Piece *pieces;
-    int        pieceN, pieceCap;
-    int       *pieceFirst;
-    int       *pieceCount;
 
-    char       password[ AC_MAX_PW + 1 ];
-    int        havePw;
-
-    /* Derived-key cache, valid while cachedSalt/cachedCount match. */
-    int        keyValid;
+    /* Derived-key cache, valid while cachedSalt/cachedCount match (and
+     * c.keyValid). */
     uint8_t    cachedSalt[ R5_SALT_LEN ];
     int        cachedCount;
     uint8_t    key[32];
@@ -235,175 +209,13 @@ struct Rar5Archive {
 };
 
 
-/* Make room for one more entry.  1 on success, 0 when out of memory, -1 when
- * the entry limit is what stopped us (see RarGrow in RARARC.C - the caller
- * has to report those two differently). */
-static int Rar5Grow( Rar5Archive *z )
+/* RAR5's own per-entry tables, to n entries (RarComGrow and RarComTrim). */
+static int Rar5OwnTables( void *arc, int n )
 {
-    int        n;
-    Rar5Entry *ne;
-    long      *nd;
+    Rar5Archive *z = (Rar5Archive *)arc;
 
-    if ( z->numEntries < z->cap ) return 1;
-    if ( (uint32_t)z->numEntries >= SZ_MAX_FILES ) return -1;
-
-    n = z->cap ? z->cap * 2 : 32;
-    if ( (uint32_t)n > SZ_MAX_FILES ) n = (int)SZ_MAX_FILES;
-    if ( n <= z->numEntries ) return 0;
-
-    ne = (Rar5Entry *)realloc( z->entries, (size_t)n * sizeof( Rar5Entry ) );
-    if ( !ne ) return 0;
-    z->entries = ne;
-
-    nd = (long *)realloc( z->dataOffset, (size_t)n * sizeof( long ) );
-    if ( !nd ) return 0;
-    z->dataOffset = nd;
-
-    {
-        Rar5Crypt *nc = (Rar5Crypt *)realloc( z->crypt,
-                                              (size_t)n * sizeof( Rar5Crypt ) );
-        if ( !nc ) return 0;
-        z->crypt = nc;
-    }
-
-    {
-        int *pf = (int *)realloc( z->pieceFirst, (size_t)n * sizeof( int ) );
-        int *pc;
-        if ( !pf ) return 0;
-        z->pieceFirst = pf;
-        pc = (int *)realloc( z->pieceCount, (size_t)n * sizeof( int ) );
-        if ( !pc ) return 0;
-        z->pieceCount = pc;
-    }
-
-    z->cap = n;
-    return 1;
-}
-
-/* Record one run of data for the entry being built - see RarAddPiece. */
-static int Rar5AddPiece( Rar5Archive *z, int entry, long off, uint32_t len )
-{
-    if ( z->pieceN >= z->pieceCap )
-    {
-        int        nc = z->pieceCap ? z->pieceCap * 2 : 32;
-        Rar5Piece *np = (Rar5Piece *)realloc( z->pieces,
-                                              (size_t)nc * sizeof( Rar5Piece ) );
-        if ( !np ) return 0;
-        z->pieces   = np;
-        z->pieceCap = nc;
-    }
-    z->pieces[z->pieceN].off = off;
-    z->pieces[z->pieceN].len = len;
-    if ( z->pieceCount[entry] == 0 )
-        z->pieceFirst[entry] = z->pieceN;
-    z->pieceCount[entry]++;
-    z->pieceN++;
-    return 1;
-}
-
-/* Read an entry's data, stepping over the volume headers between its pieces. */
-typedef struct {
-    Rar5Archive *z;
-    int          first, count, pi;
-    uint32_t     used;
-    int          started;
-} Rar5DataReader;
-
-static void Rar5DataInit( Rar5DataReader *r, Rar5Archive *z, int idx )
-{
-    r->z       = z;
-    r->first   = z->pieceFirst[idx];
-    r->count   = z->pieceCount[idx];
-    r->pi      = 0;
-    r->used    = 0;
-    r->started = 0;
-}
-
-static int Rar5DataRead( Rar5DataReader *r, void *buf, uint32_t len )
-{
-    uint8_t *p    = (uint8_t *)buf;
-    uint32_t done = 0;
-
-    while ( done < len )
-    {
-        Rar5Piece *pc;
-        uint32_t   avail, take;
-
-        if ( r->pi >= r->count ) return 0;
-        pc = &r->z->pieces[ r->first + r->pi ];
-
-        if ( !r->started )
-        {
-            if ( VolSeek( r->z->fp, pc->off + (long)r->used, SEEK_SET ) != 0 )
-                return 0;
-            r->started = 1;
-        }
-
-        avail = pc->len - r->used;
-        if ( avail == 0 ) { r->pi++; r->used = 0; r->started = 0; continue; }
-
-        take = ( avail < len - done ) ? avail : len - done;
-        if ( VolRead( p + done, 1, take, r->z->fp ) != take ) return 0;
-        done    += take;
-        r->used += take;
-        if ( r->used >= pc->len ) { r->pi++; r->used = 0; r->started = 0; }
-    }
-    return 1;
-}
-
-/* Hand back the slack the doubling left over once the scan is done. */
-static void Rar5Trim( Rar5Archive *z )
-{
-    int        n = z->numEntries ? z->numEntries : 1;
-    Rar5Entry *ne;
-    long      *nd;
-
-    if ( n >= z->cap ) return;
-
-    ne = (Rar5Entry *)realloc( z->entries, (size_t)n * sizeof( Rar5Entry ) );
-    if ( ne ) z->entries = ne;
-    nd = (long *)realloc( z->dataOffset, (size_t)n * sizeof( long ) );
-    if ( nd ) z->dataOffset = nd;
-    {
-        Rar5Crypt *nc = (Rar5Crypt *)realloc( z->crypt,
-                                              (size_t)n * sizeof( Rar5Crypt ) );
-        if ( nc ) z->crypt = nc;
-        if ( ne && nd && nc ) z->cap = n;
-    }
-}
-
-/*---- path helpers -------------------------------------------------------- */
-static void MakeDirs( const char *path, int includeLast )
-{
-    char  buf[SZ_MAX_NAME * 2];
-    char *p;
-    lstrcpyn( buf, path, sizeof( buf ) );
-    p = buf;
-    if ( p[0] && p[1] == ':' ) p += 2;
-    if ( *p == '\\' ) p++;
-    for ( ; *p; p++ )
-        if ( *p == '\\' ) { *p = '\0'; _mkdir( buf ); *p = '\\'; }
-    if ( includeLast )
-        _mkdir( buf );
-}
-
-/* destDir\name with the name made filesystem-safe (ArcFsName, ARCFILE.C). */
-static void BuildOut( char *dst, int dstSize,
-                      const char *destDir, const char *name, int isDir )
-{
-    char        fsname[SZ_MAX_NAME];
-    const char *s = fsname;
-    int         n = 0;
-
-    ArcFsName( fsname, sizeof( fsname ), name, isDir );
-    if ( destDir && destDir[0] )
-    {
-        while ( destDir[n] && n < dstSize - 2 ) { dst[n] = destDir[n]; n++; }
-        /* '/' counts as a separator too - see BuildPath in SZARC.C. */
-        if ( n > 0 && dst[n-1] != '\\' && dst[n-1] != '/' ) dst[n++] = '\\';
-    }
-    while ( *s && n < dstSize - 1 ) dst[n++] = *s++;
-    dst[n] = '\0';
+    return RarRealloc( &z->entries, n, sizeof( Rar5Entry ) ) &&
+           RarRealloc( &z->crypt, n, sizeof( Rar5Crypt ) );
 }
 
 /*---- reading one block ---------------------------------------------------- *
@@ -433,19 +245,19 @@ static int Rar5ReadBlock( Rar5Archive *z, long pos, uint8_t **hdrOut,
     int      vLen;
 
     *hdrOut = NULL;
-    if ( VolSeek( z->fp, pos, SEEK_SET ) != 0 ) return RAR5_BLK_END;
+    if ( VolSeek( z->c.fp, pos, SEEK_SET ) != 0 ) return RAR5_BLK_END;
 
     if ( !z->hdrEncrypted )
     {
         uint8_t crc[4];
 
-        if ( VolRead( crc, 1, 4, z->fp ) != 4 ) return RAR5_BLK_END;
-        if ( RdVintFile( z->fp, &headSize, &vLen ) != 0 ) return RAR5_BLK_END;
+        if ( VolRead( crc, 1, 4, z->c.fp ) != 4 ) return RAR5_BLK_END;
+        if ( RdVintFile( z->c.fp, &headSize, &vLen ) != 0 ) return RAR5_BLK_END;
         if ( headSize == 0 || headSize > 0x100000UL ) return SZ_ERR_FORMAT;
 
         hdr = (uint8_t *)malloc( headSize );
         if ( !hdr ) return SZ_ERR_MEMORY;
-        if ( VolRead( hdr, 1, headSize, z->fp ) != headSize )
+        if ( VolRead( hdr, 1, headSize, z->c.fp ) != headSize )
         { free( hdr ); return SZ_ERR_READ; }
 
         *hdrOut      = hdr;
@@ -462,12 +274,12 @@ static int Rar5ReadBlock( Rar5Archive *z, long pos, uint8_t **hdrOut,
         uint32_t    v, shift;
         unsigned    i;
 
-        if ( VolRead( iv, 1, R5_IV_LEN, z->fp ) != R5_IV_LEN )
+        if ( VolRead( iv, 1, R5_IV_LEN, z->c.fp ) != R5_IV_LEN )
             return RAR5_BLK_END;
 
         blk = (uint8_t *)malloc( 16 );
         if ( !blk ) return SZ_ERR_MEMORY;
-        if ( VolRead( blk, 1, 16, z->fp ) != 16 )
+        if ( VolRead( blk, 1, 16, z->c.fp ) != 16 )
         { free( blk ); return RAR5_BLK_END; }
         AesCbcInit( &cbc, z->hdrKey, 32, iv );
         AesCbcDecrypt( &cbc, blk, 16 );
@@ -496,7 +308,7 @@ static int Rar5ReadBlock( Rar5Archive *z, long pos, uint8_t **hdrOut,
         }
         if ( padded > 16 )
         {
-            if ( VolRead( blk + 16, 1, (size_t)( padded - 16 ), z->fp )
+            if ( VolRead( blk + 16, 1, (size_t)( padded - 16 ), z->c.fp )
                      != (size_t)( padded - 16 ) )
             { free( blk ); return SZ_ERR_BADPASS; }
             AesCbcDecrypt( &cbc, blk + 16, (uint32_t)( padded - 16 ) );
@@ -527,15 +339,6 @@ static int Rar5ReadBlock( Rar5Archive *z, long pos, uint8_t **hdrOut,
 }
 
 /*---- open + walk the blocks ---------------------------------------------- */
-/* The next block: "len" bytes on from "body", or the largest long when a
- * long cannot hold that.  That ends the walk, as any place past the volume
- * does; a position that wrapped would go back to a block already read. */
-static long Rar5NextPos( long body, uint32_t len )
-{
-    if ( len > (uint32_t)( 0x7FFFFFFFL - body ) ) return 0x7FFFFFFFL;
-    return body + (long)len;
-}
-
 int Rar5OpenPw( const char *path, const char *pw, Rar5Archive **out )
 {
     Rar5Archive *z;
@@ -549,78 +352,31 @@ int Rar5OpenPw( const char *path, const char *pw, Rar5Archive **out )
 
     z = (Rar5Archive *)calloc( 1, sizeof( Rar5Archive ) );
     if ( !z ) return SZ_ERR_MEMORY;
-    /* Gather the volume set - see the same block in RarOpenPw.  RAR5 only ever
-     * uses the .partN.rar scheme, but VolRarNextName covers both and there is
-     * no reason to teach this file the difference. */
-    {
-        char  first[VOL5_PATH_MAX];
-        char  cur[VOL5_PATH_MAX];
-        char  next[VOL5_PATH_MAX];
-        char *names[RAR5_MAX_VOLUMES];
-        int   n = 0, i;
+    /* The volume set, from whichever volume the user named, and the
+     * password (see RarComOpen). */
+    rc = RarComOpen( &z->c, path, pw );
+    if ( rc != SZ_OK ) { Rar5Close( z ); return rc; }
 
-        if ( !VolRarFirstName( path, first, sizeof first ) )
-        { Rar5Close( z ); return SZ_ERR_OPEN; }
-        {
-            FILE *probe = fopen( first, "rb" );
-            if ( probe ) fclose( probe );
-            else         lstrcpyn( first, path, sizeof first );
-        }
-
-        lstrcpyn( cur, first, sizeof cur );
-        for ( ;; )
-        {
-            FILE *probe = fopen( cur, "rb" );
-            if ( !probe ) break;
-            fclose( probe );
-
-            names[n] = (char *)malloc( strlen( cur ) + 1 );
-            if ( !names[n] ) { for ( i = 0; i < n; i++ ) free( names[i] );
-                               Rar5Close( z ); return SZ_ERR_MEMORY; }
-            strcpy( names[n], cur );
-            n++;
-            if ( n >= RAR5_MAX_VOLUMES ) break;
-            if ( !VolRarNextName( cur, next, sizeof next ) ) break;
-            lstrcpyn( cur, next, sizeof cur );
-        }
-
-        if ( n == 0 ) { Rar5Close( z ); return SZ_ERR_OPEN; }
-
-        rc = VolOpenList( (const char *const *)names, n, &z->fp );
-        for ( i = 0; i < n; i++ ) free( names[i] );
-        if ( rc != SZ_OK ) { Rar5Close( z ); return rc; }
-        z->volumes = n;
-        rc = SZ_OK;
-    }
-
-    /* Before the walk, not after it: a -hp archive has no readable directory
-     * without the password. */
-    if ( pw && pw[0] )
-    {
-        lstrcpyn( z->password, pw, sizeof( z->password ) );
-        z->havePw = 1;
-    }
-
-    if ( VolRead( sig, 1, 8, z->fp ) != 8 || memcmp( sig, RAR5_SIG, 8 ) != 0 )
+    if ( VolRead( sig, 1, 8, z->c.fp ) != 8 || memcmp( sig, RAR5_SIG, 8 ) != 0 )
     { Rar5Close( z ); return SZ_ERR_SIG; }
 
-    z->numEntries = 0;
+    z->c.numEntries = 0;
 
     /* Once per volume: each is a whole archive with its own signature, main
      * header and end block.  See the same loop in RarOpenPw. */
-    for ( vol = 0; vol < z->volumes && rc == SZ_OK; vol++ )
+    for ( vol = 0; vol < z->c.volumes && rc == SZ_OK; vol++ )
     {
-        long volBase = VolVolumeStart( z->fp, vol );
-        long volEnd  = volBase + VolVolumeLen( z->fp, vol );
+        long volBase = VolVolumeStart( z->c.fp, vol );
+        long volEnd  = volBase + VolVolumeLen( z->c.fp, vol );
 
         if ( vol > 0 )
         {
             uint8_t s[8];
 
-            if ( VolSeek( z->fp, volBase, SEEK_SET ) != 0 ||
-                 VolRead( s, 1, 8, z->fp ) != 8 ||
+            if ( VolSeek( z->c.fp, volBase, SEEK_SET ) != 0 ||
+                 VolRead( s, 1, 8, z->c.fp ) != 8 ||
                  memcmp( s, RAR5_SIG, 8 ) != 0 )
-            { z->volumes = vol; break; }
+            { z->c.volumes = vol; break; }
         }
 
         pos = volBase + 8;
@@ -661,7 +417,7 @@ int Rar5OpenPw( const char *path, const char *pw, Rar5Archive **out )
             uint32_t encVer = BrVint( &b );
             uint32_t encFlg = BrVint( &b );
 
-            if ( !z->havePw ) { free( hdr ); rc = SZ_ERR_PASSWORD; break; }
+            if ( !z->c.havePw ) { free( hdr ); rc = SZ_ERR_PASSWORD; break; }
 
             /* Version 0 is the only one defined; a later one would have a
              * layout we cannot guess at, and guessing would mean decrypting
@@ -683,7 +439,7 @@ int Rar5OpenPw( const char *path, const char *pw, Rar5Archive **out )
                 if ( kdfCount < 0 || kdfCount > 24 )
                 { free( hdr ); rc = SZ_ERR_UNSUPPORTED; break; }
 
-                Rar5DeriveKeys( z->password, salt, kdfCount,
+                Rar5DeriveKeys( z->c.password, salt, kdfCount,
                                 z->hdrKey, z->hashKey, z->pswCheck );
 
                 /* THE PASSWORD CHECK, and this is the good case: it settles
@@ -720,7 +476,7 @@ int Rar5OpenPw( const char *path, const char *pw, Rar5Archive **out )
             uint32_t arcFlags = BrVint( &b );
 
             if ( vol == 0 && !b.err && !( arcFlags & H5A_VOLUME ) )
-                z->volumes = 1;
+                z->c.volumes = 1;
             if ( vol == 0 && !b.err ) z->arcFlags = arcFlags;
         }
 
@@ -748,17 +504,17 @@ int Rar5OpenPw( const char *path, const char *pw, Rar5Archive **out )
              * final part carries the CRC of the whole reassembled file, so
              * letting each overwrite the last leaves the value the joined data
              * must match. */
-            if ( !b.err && ( flags & H5F_SPLIT_BEFORE ) && z->numEntries > 0 )
+            if ( !b.err && ( flags & H5F_SPLIT_BEFORE ) && z->c.numEntries > 0 )
             {
-                int last5 = z->numEntries - 1;
+                int last5 = z->c.numEntries - 1;
 
-                if ( !Rar5AddPiece( z, last5, body, dataSize ) )
+                if ( !RarComAddPiece( &z->c, last5, body, dataSize ) )
                 { rc = SZ_ERR_MEMORY; free( hdr ); break; }
                 z->entries[last5].packed += dataSize;
                 if ( fileFlags & F5_CRC )
                 { z->entries[last5].crc = dcrc; z->entries[last5].hasCrc = 1; }
                 free( hdr );
-                pos = Rar5NextPos( body, dataSize );
+                pos = RarNextPos( body, dataSize );
                 continue;
             }
 
@@ -767,17 +523,17 @@ int Rar5OpenPw( const char *path, const char *pw, Rar5Archive **out )
                 Rar5Entry *e;
                 int      k, last;
                 uint32_t avail = (uint32_t)( b.end - b.p );
-                int      g     = Rar5Grow( z );
+                int      g     = RarComGrow( &z->c, Rar5OwnTables, z );
 
                 if ( g <= 0 )
                 {
                     free( hdr );
                     rc = ( g < 0 )
-                       ? ArcCheckEntryCount( (uint32_t)z->numEntries + 1 )
+                       ? ArcCheckEntryCount( (uint32_t)z->c.numEntries + 1 )
                        : SZ_ERR_MEMORY;
                     break;
                 }
-                e = &z->entries[z->numEntries];
+                e = &z->entries[z->c.numEntries];
                 if ( nameLen > avail ) nameLen = avail;
 
                 /* The name is UTF-8 by the format: into the code page, the
@@ -818,7 +574,7 @@ int Rar5OpenPw( const char *path, const char *pw, Rar5Archive **out )
                  * when the truth is that it is locked.
                  *--------------------------------------------------------*/
                 {
-                    Rar5Crypt *cy = &z->crypt[z->numEntries];
+                    Rar5Crypt *cy = &z->crypt[z->c.numEntries];
 
                     memset( cy, 0, sizeof( *cy ) );
 
@@ -876,31 +632,31 @@ int Rar5OpenPw( const char *path, const char *pw, Rar5Archive **out )
                  * padded to a cipher boundary.  Rar5ReadBlock worked that out
                  * and it is taken from there, so the arithmetic lives in one
                  * place rather than two. */
-                z->dataOffset[z->numEntries] = body;
+                z->c.dataOffset[z->c.numEntries] = body;
 
-                z->pieceCount[z->numEntries] = 0;
-                z->pieceFirst[z->numEntries] = 0;
-                if ( !Rar5AddPiece( z, z->numEntries, body, dataSize ) )
+                z->c.pieceCount[z->c.numEntries] = 0;
+                z->c.pieceFirst[z->c.numEntries] = 0;
+                if ( !RarComAddPiece( &z->c, z->c.numEntries, body, dataSize ) )
                 { rc = SZ_ERR_MEMORY; free( hdr ); break; }
 
-                z->numEntries++;
+                z->c.numEntries++;
             }
         }
 
         free( hdr );
-        pos = Rar5NextPos( body, dataSize );
+        pos = RarNextPos( body, dataSize );
     }
     }   /* per-volume */
 
     /* Did the last block of the last volume expect a continuation? */
     if ( rc == SZ_OK && lastSplitAfter )
-        z->volIncomplete = 1;
+        z->c.volIncomplete = 1;
 
     /* AN INCOMPLETE SET - see the longer note in RarOpenPw.  The last block of
      * the last volume we have says whether RAR meant to continue into another
      * one; if it did and there is none, the listing is short of both the rest
      * of that file and everything after it. */
-    if ( rc == SZ_OK && z->volIncomplete )
+    if ( rc == SZ_OK && z->c.volIncomplete )
         rc = SZ_ERR_VOLUME;
 
     /* THE EMPTY-ARCHIVE TRAP, the same one RarOpenPw guards - see the longer
@@ -913,14 +669,9 @@ int Rar5OpenPw( const char *path, const char *pw, Rar5Archive **out )
         rc = SZ_ERR_READ;
 
     if ( rc != SZ_OK ) { Rar5Close( z ); return rc; }
-    Rar5Trim( z );
+    RarComTrim( &z->c, Rar5OwnTables, z );
     *out = z;
     return SZ_OK;
-}
-
-int Rar5Open( const char *path, Rar5Archive **out )
-{
-    return Rar5OpenPw( path, NULL, out );
 }
 
 /* RAR5 is STORED-ONLY here (compressed RAR5 returns SZ_ERR_UNSUPPORTED before
@@ -936,17 +687,17 @@ uint32_t Rar5MemNeeded( Rar5Archive *r )
 
 int Rar5NumEntries( Rar5Archive *r )
 {
-    return r ? r->numEntries : 0;
+    return r ? r->c.numEntries : 0;
 }
 
 int Rar5VolumeCount( Rar5Archive *r )
 {
-    return ( r && r->volumes > 0 ) ? r->volumes : 1;
+    return ( r && r->c.volumes > 0 ) ? r->c.volumes : 1;
 }
 
 const Rar5Entry *Rar5GetEntry( Rar5Archive *r, int index )
 {
-    if ( !r || index < 0 || index >= r->numEntries ) return NULL;
+    if ( !r || index < 0 || index >= r->c.numEntries ) return NULL;
     return &r->entries[index];
 }
 
@@ -966,18 +717,18 @@ const Rar5Entry *Rar5GetEntry( Rar5Archive *r, int index )
  */
 static int Rar5EnsureKey( Rar5Archive *z, const Rar5Crypt *cy )
 {
-    if ( !z->havePw )
+    if ( !z->c.havePw )
         return SZ_ERR_PASSWORD;
 
-    if ( !z->keyValid ||
+    if ( !z->c.keyValid ||
          z->cachedCount != cy->kdfCount ||
          memcmp( z->cachedSalt, cy->salt, R5_SALT_LEN ) != 0 )
     {
-        Rar5DeriveKeys( z->password, cy->salt, cy->kdfCount,
+        Rar5DeriveKeys( z->c.password, cy->salt, cy->kdfCount,
                         z->key, z->hashKey, z->pswCheck );
         memcpy( z->cachedSalt, cy->salt, R5_SALT_LEN );
         z->cachedCount = cy->kdfCount;
-        z->keyValid    = 1;
+        z->c.keyValid    = 1;
     }
 
     /* RAR5 is the one format here that can say "wrong password" for certain
@@ -1000,13 +751,13 @@ static int Rar5ExtractIndex( Rar5Archive *z, int idx, const char *destDir )
     uint32_t      crc, remain;
     unsigned int  toRead;
     uint8_t       buf[512];
-    Rar5DataReader dr;
+    RarDataReader  dr;
     int           rc;
 
     /* destDir == NULL means "test only": read + CRC-check but write nothing. */
     if ( destDir )
     {
-        BuildOut( outPath, sizeof( outPath ), destDir, e->name, e->isDir );
+        ArcBuildOut( outPath, sizeof( outPath ), destDir, e->name, e->isDir );
         /* Nothing to create, or skipped/cancelled at the 8.3 prompt - see
          * ArcNameVerdict in ARCDEFS.H. */
         if ( ArcNameVerdict() == ARC_NAME_ABORT ) return SZ_ERR_CANCEL;
@@ -1017,7 +768,7 @@ static int Rar5ExtractIndex( Rar5Archive *z, int idx, const char *destDir )
     {
         if ( destDir && !ArcFlattenPaths() )
         {
-            MakeDirs( outPath, 1 );
+            ArcMakeDirs( outPath, 1 );
             if ( e->dosAttr ) SetFileDosAttr( outPath, e->attrib, 1 );
         }
         return SZ_OK;
@@ -1038,11 +789,11 @@ static int Rar5ExtractIndex( Rar5Archive *z, int idx, const char *destDir )
             return SZ_ERR_UNSUPPORTED;
     }
 
-    Rar5DataInit( &dr, z, idx );
+    RarDataInit( &dr, &z->c, idx );
 
     if ( destDir )
     {
-        MakeDirs( outPath, 0 );
+        ArcMakeDirs( outPath, 0 );
         out = fopen( outPath, "wb" );
         if ( !out ) return SZ_ERR_WRITE;
     }
@@ -1070,7 +821,7 @@ static int Rar5ExtractIndex( Rar5Archive *z, int idx, const char *destDir )
             if ( cy->encrypted && ( toRead & 15 ) )
             { rc = SZ_ERR_DATA; break; }
 
-            if ( !Rar5DataRead( &dr, buf, toRead ) )
+            if ( !RarDataRead( &dr, buf, toRead ) )
             { rc = SZ_ERR_READ; break; }
 
             if ( cy->encrypted )
@@ -1095,7 +846,7 @@ static int Rar5ExtractIndex( Rar5Archive *z, int idx, const char *destDir )
             remain -= toRead;
         }
     }
-    if ( out ) fclose( out );
+    if ( out && fclose( out ) != 0 && rc == SZ_OK ) rc = SZ_ERR_WRITE;
 
     if ( rc == SZ_OK && e->hasCrc )
     {
@@ -1136,17 +887,8 @@ static int Rar5ExtractIndex( Rar5Archive *z, int idx, const char *destDir )
 int Rar5ExtractAll( Rar5Archive *r, const char *destDir,
                     SzProgress prog, void *user )
 {
-    int i, rc;
-    if ( !r ) return SZ_ERR_FORMAT;
-    for ( i = 0; i < r->numEntries; i++ )
-    {
-        if ( !r->entries[i].name[0] ) continue;
-        if ( prog && !prog( user, i, r->numEntries, r->entries[i].name ) )
-            return SZ_ERR_CANCEL;
-        rc = Rar5ExtractIndex( r, i, destDir );
-        if ( rc ) return rc;
-    }
-    return SZ_OK;
+    return Rar5ExtractItems( r, NULL, r ? r->c.numEntries : 0, destDir, prog,
+                             user );
 }
 
 int Rar5ExtractItems( Rar5Archive *r, const int *indices, int count,
@@ -1156,10 +898,10 @@ int Rar5ExtractItems( Rar5Archive *r, const int *indices, int count,
     if ( !r ) return SZ_ERR_FORMAT;
     for ( k = 0; k < count; k++ )
     {
-        idx = indices[k];
-        if ( idx < 0 || idx >= r->numEntries ) continue;
+        idx = indices ? indices[k] : k;          /* NULL: every entry */
+        if ( idx < 0 || idx >= r->c.numEntries ) continue;
         if ( !r->entries[idx].name[0] ) continue;
-        if ( prog && !prog( user, idx, r->numEntries, r->entries[idx].name ) )
+        if ( prog && !prog( user, idx, r->c.numEntries, r->entries[idx].name ) )
             return SZ_ERR_CANCEL;
         rc = Rar5ExtractIndex( r, idx, destDir );
         if ( rc ) return rc;
@@ -1171,12 +913,8 @@ void Rar5Close( Rar5Archive *r )
 {
     if ( r )
     {
-        if ( r->fp )         VolClose( r->fp );
+        RarComFree( &r->c );
         if ( r->entries )    free( r->entries );
-        if ( r->dataOffset ) free( r->dataOffset );
-        if ( r->pieces )     free( r->pieces );
-        if ( r->pieceFirst ) free( r->pieceFirst );
-        if ( r->pieceCount ) free( r->pieceCount );
         if ( r->crypt )      free( r->crypt );
         free( r );
     }
@@ -1186,28 +924,7 @@ void Rar5Close( Rar5Archive *r )
 
 void Rar5SetPassword( Rar5Archive *r, const char *pw )
 {
-    if ( !r ) return;
-
-    /* Any change invalidates the derived key, including clearing it - keeping
-     * a key derived from a password that is no longer set would decrypt with
-     * something the user has retracted. */
-    r->keyValid = 0;
-
-    if ( !pw || !pw[0] )
-    {
-        r->password[0] = '\0';
-        r->havePw      = 0;
-        return;
-    }
-    strncpy( r->password, pw, AC_MAX_PW );
-    r->password[ AC_MAX_PW ] = '\0';
-    r->havePw = 1;
-}
-
-int Rar5EntryEncrypted( Rar5Archive *r, int index )
-{
-    if ( !r || index < 0 || index >= r->numEntries ) return 0;
-    return r->crypt[index].encrypted;
+    if ( r ) RarComSetPassword( &r->c, pw );
 }
 
 int Rar5NeedsPassword( Rar5Archive *r )
@@ -1215,7 +932,7 @@ int Rar5NeedsPassword( Rar5Archive *r )
     int i;
 
     if ( !r ) return 0;
-    for ( i = 0; i < r->numEntries; i++ )
+    for ( i = 0; i < r->c.numEntries; i++ )
         if ( r->crypt[i].encrypted )
             return 1;
     return 0;
@@ -1267,27 +984,7 @@ int Rar5NeedsPassword( Rar5Archive *r )
 #define X5M_LOCATOR     1        /* main-header extra record: QO/RR offsets */
 #define C5_SOLID        0x0040   /* compression info: uses earlier files    */
 
-#define R5_DEL_BUF      32768U   /* copy buffer                             */
-#define R5_DEL_STEP     65536UL  /* progress every this many bytes copied   */
 #define R5_VINT_MAX     5        /* bytes in a vint of 32 bits              */
-
-typedef struct {
-    Rar5Archive    *z;
-    const uint8_t  *del;
-    FILE           *out;          /* NULL while deciding                    */
-    ArcCompProgress prog;
-    void           *user;
-    uint8_t        *buf;
-    long            fileLen;
-    int             keptN;        /* entries to write, from the first pass  */
-    int             kept;         /* entries met so far that stay           */
-    uint32_t        total;        /* bytes to write, from the first pass    */
-    uint32_t        done;         /* bytes written                          */
-    uint32_t        nextTick;
-    const char     *name;         /* entry being copied, for the progress   */
-} Rar5Del;
-
-static char g_rar5DelWhy[400];
 
 /* A vint that must fit 32 bits: *big is set when one does not, which BrVint
  * would quietly have cut short. */
@@ -1328,50 +1025,6 @@ static uint32_t R5PutVint( uint8_t *dst, uint32_t v )
     return n;
 }
 
-static int Rar5DelTick( Rar5Del *d )
-{
-    if ( !d->out || !d->prog ) return SZ_OK;
-    if ( !d->prog( d->user, d->kept > 0 ? d->kept - 1 : 0, d->keptN,
-                   d->name ? d->name : "", d->done >> 10, d->total >> 10 ) )
-        return SZ_ERR_CANCEL;
-    return SZ_OK;
-}
-
-/* Bytes from memory to the new archive (or only counted, while deciding). */
-static int Rar5DelPut( Rar5Del *d, const uint8_t *src, uint32_t len )
-{
-    if ( !d->out ) { d->total += len; return SZ_OK; }
-    if ( fwrite( src, 1, (size_t)len, d->out ) != (size_t)len )
-        return SZ_ERR_WRITE;
-    d->done += len;
-    return SZ_OK;
-}
-
-/* Bytes [from, from + len) of the old archive to the new one, unchanged. */
-static int Rar5DelCopy( Rar5Del *d, long from, long len )
-{
-    if ( !d->out ) { d->total += (uint32_t)len; return SZ_OK; }
-    if ( VolSeek( d->z->fp, from, SEEK_SET ) != 0 ) return SZ_ERR_READ;
-
-    while ( len > 0 )
-    {
-        uint32_t take = ( len > (long)R5_DEL_BUF ) ? R5_DEL_BUF : (uint32_t)len;
-
-        if ( VolRead( d->buf, 1, take, d->z->fp ) != take ) return SZ_ERR_READ;
-        if ( fwrite( d->buf, 1, (size_t)take, d->out ) != (size_t)take )
-            return SZ_ERR_WRITE;
-        len     -= (long)take;
-        d->done += take;
-        if ( d->done >= d->nextTick )
-        {
-            int rc = Rar5DelTick( d );
-            if ( rc != SZ_OK ) return rc;
-            d->nextTick = d->done + R5_DEL_STEP;
-        }
-    }
-    return SZ_OK;
-}
-
 /* The main header, without its locator record and without the recovery-
  * record flag - or copied as it is when it has neither.  hdr/headSize is the
  * header body in the clear; [pos, body) is the block as it lies in the file.
@@ -1382,10 +1035,10 @@ static int Rar5DelCopy( Rar5Del *d, long from, long len )
  * and only the vints at the front change size, so everything between the
  * archive flags and the extra area is carried across as bytes - the volume
  * number, and whatever a later RAR puts there. */
-static int Rar5DelMain( Rar5Del *d, const uint8_t *hdr, uint32_t headSize,
+static int Rar5DelMain( RarDel *d, const uint8_t *hdr, uint32_t headSize,
                         long pos, long body )
 {
-    Rar5Archive   *z = d->z;
+    Rar5Archive   *z = (Rar5Archive *)d->arc;
     BRd            b, x;
     uint32_t       type, flags, extraSize = 0, dataSize = 0, arcFlags;
     uint32_t       newExtra, newSize, n, full, padded;
@@ -1426,7 +1079,7 @@ static int Rar5DelMain( Rar5Del *d, const uint8_t *hdr, uint32_t headSize,
     }
 
     if ( !loc && !( arcFlags & H5A_RECOVERY ) )
-        return Rar5DelCopy( d, pos, body - pos );
+        return RarDelCopy( d, pos, body - pos );
 
     /* Room for the CRC, the size vint, the body (which only shrinks) and the
      * cipher padding. */
@@ -1477,7 +1130,7 @@ static int Rar5DelMain( Rar5Del *d, const uint8_t *hdr, uint32_t headSize,
 
     if ( !z->hdrEncrypted )
     {
-        rc = Rar5DelPut( d, nb, full );
+        rc = RarDelPut( d, nb, full );
         free( nb );
         return rc;
     }
@@ -1491,18 +1144,18 @@ static int Rar5DelMain( Rar5Del *d, const uint8_t *hdr, uint32_t headSize,
         uint8_t     iv[R5_IV_LEN];
         AesCbcState cbc;
 
-        if ( VolSeek( z->fp, pos, SEEK_SET ) != 0 ||
-             VolRead( iv, 1, R5_IV_LEN, z->fp ) != R5_IV_LEN )
+        if ( VolSeek( z->c.fp, pos, SEEK_SET ) != 0 ||
+             VolRead( iv, 1, R5_IV_LEN, z->c.fp ) != R5_IV_LEN )
             rc = SZ_ERR_READ;
         else if ( AesCbcInit( &cbc, z->hdrKey, 32, iv ) != SZ_OK ||
                   aes_cbc_encrypt( cbc.rk, cbc.nr, iv, nb, nb,
                                    (int)padded ) != 0 )
             rc = SZ_ERR_UNSUPPORTED;
-        if ( rc == SZ_OK ) rc = Rar5DelPut( d, iv, R5_IV_LEN );
+        if ( rc == SZ_OK ) rc = RarDelPut( d, iv, R5_IV_LEN );
     }
     else
-        rc = Rar5DelPut( d, nb, R5_IV_LEN );            /* counted only */
-    if ( rc == SZ_OK ) rc = Rar5DelPut( d, nb, padded );
+        rc = RarDelPut( d, nb, R5_IV_LEN );            /* counted only */
+    if ( rc == SZ_OK ) rc = RarDelPut( d, nb, padded );
     free( nb );
     return rc;
 }
@@ -1527,9 +1180,9 @@ static int Rar5SubName( BRd *b, const uint8_t **name, uint32_t *nameLen )
 }
 
 /* One pass over the block chain.  d->out NULL decides; otherwise copies. */
-static int Rar5DelWalk( Rar5Del *d, const char **why )
+static int Rar5DelWalk( RarDel *d, const char **why )
 {
-    Rar5Archive *z      = d->z;
+    Rar5Archive *z      = (Rar5Archive *)d->arc;
     int          wasEnc = z->hdrEncrypted;
     long         pos    = 8;
     int          entry  = 0;
@@ -1540,7 +1193,7 @@ static int Rar5DelWalk( Rar5Del *d, const char **why )
     /* Replay the open: blocks are plain until the crypt header. */
     z->hdrEncrypted = 0;
     d->kept = 0;
-    rc = Rar5DelCopy( d, 0, 8 );                        /* the signature */
+    rc = RarDelCopy( d, 0, 8 );                        /* the signature */
 
     while ( rc == SZ_OK && pos < d->fileLen )
     {
@@ -1566,9 +1219,7 @@ static int Rar5DelWalk( Rar5Del *d, const char **why )
         if ( big )
         {
             free( hdr );
-            *why = "This archive holds a file of 4 GB or more, which is "
-                   "too large to copy.";
-            rc = SZ_ERR_UNSUPPORTED;
+            rc = RarDelTooBig( why );
             break;
         }
 
@@ -1586,7 +1237,7 @@ static int Rar5DelWalk( Rar5Del *d, const char **why )
         {
             rc = Rar5DelMain( d, hdr, headSize, pos, body );
             if ( rc == SZ_OK && end > body )
-                rc = Rar5DelCopy( d, body, end - body );
+                rc = RarDelCopy( d, body, end - body );
             keep = 0;                                   /* written above */
         }
         else if ( type == H5_FILE )
@@ -1598,7 +1249,7 @@ static int Rar5DelWalk( Rar5Del *d, const char **why )
             /* The reader made an entry of every file header in a single
              * volume, in order; if one does not line up, the archive is not
              * the one that was listed. */
-            if ( entry >= z->numEntries || z->dataOffset[entry] != body )
+            if ( entry >= z->c.numEntries || z->c.dataOffset[entry] != body )
             { free( hdr ); rc = SZ_ERR_FORMAT; break; }
 
             fileFlags = BrVint( &b );
@@ -1620,14 +1271,8 @@ static int Rar5DelWalk( Rar5Del *d, const char **why )
             }
             else if ( hasData && ( compInfo & C5_SOLID ) && broken )
             {
-                sprintf( g_rar5DelWhy,
-                         "This is a solid archive, and \"%.100s\" is unpacked "
-                         "using files that are selected for deleting.  Select "
-                         "\"%.100s\" and the files after that file as well, or "
-                         "keep the earlier files.", e->name, e->name );
-                *why = g_rar5DelWhy;
+                rc = RarDelSolid( why, e->name );
                 free( hdr );
-                rc = SZ_ERR_UNSUPPORTED;
                 break;
             }
 
@@ -1637,7 +1282,7 @@ static int Rar5DelWalk( Rar5Del *d, const char **why )
             {
                 d->kept++;
                 d->name = e->name;
-                rc = Rar5DelTick( d );
+                rc = RarDelTick( d );
             }
             entry++;
         }
@@ -1659,13 +1304,13 @@ static int Rar5DelWalk( Rar5Del *d, const char **why )
         }
 
         free( hdr );
-        if ( rc == SZ_OK && keep ) rc = Rar5DelCopy( d, pos, end - pos );
+        if ( rc == SZ_OK && keep ) rc = RarDelCopy( d, pos, end - pos );
         pos = end;
         if ( stop ) break;
     }
 
     z->hdrEncrypted = wasEnc;
-    if ( rc == SZ_OK && entry != z->numEntries ) rc = SZ_ERR_FORMAT;
+    if ( rc == SZ_OK && entry != z->c.numEntries ) rc = SZ_ERR_FORMAT;
     if ( rc == SZ_OK && !d->out ) d->keptN = d->kept;
     return rc;
 }
@@ -1673,41 +1318,8 @@ static int Rar5DelWalk( Rar5Del *d, const char **why )
 int Rar5DeleteWrite( Rar5Archive *r, const uint8_t *del, FILE *out,
                      ArcCompProgress prog, void *user, const char **why )
 {
-    Rar5Del d;
-    int     rc;
-
     if ( !r ) return SZ_ERR_FORMAT;
-
-    if ( r->arcFlags & H5A_LOCKED )
-    {
-        *why = "WinRAR has locked this archive, and a locked archive cannot "
-               "be changed.";
-        return SZ_ERR_UNSUPPORTED;
-    }
-    if ( r->volumes != 1 || ( r->arcFlags & H5A_VOLUME ) )
-    {
-        *why = "This archive is one volume of a set.  Files cannot be "
-               "deleted from a multi-volume archive.";
-        return SZ_ERR_UNSUPPORTED;
-    }
-    if ( !del ) return SZ_OK;
-
-    memset( &d, 0, sizeof( d ) );
-    d.z       = r;
-    d.del     = del;
-    d.fileLen = VolVolumeLen( r->fp, 0 );
-
-    rc = Rar5DelWalk( &d, why );
-    if ( rc != SZ_OK || !out ) return rc;
-
-    d.buf = (uint8_t *)malloc( R5_DEL_BUF );
-    if ( !d.buf ) return SZ_ERR_MEMORY;
-    d.out      = out;
-    d.prog     = prog;
-    d.user     = user;
-    d.nextTick = R5_DEL_STEP;
-    rc = Rar5DelWalk( &d, why );
-    if ( rc == SZ_OK ) rc = Rar5DelTick( &d );          /* the bar at 100% */
-    free( d.buf );
-    return rc;
+    return RarDelRun( Rar5DelWalk, r, &r->c, ( r->arcFlags & H5A_LOCKED ) != 0,
+                      ( r->arcFlags & H5A_VOLUME ) != 0, del, out, prog, user,
+                      why );
 }

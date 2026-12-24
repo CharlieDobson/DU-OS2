@@ -138,8 +138,8 @@ const char *ArcMemFailHint( void );
  * whether it holds two files or twenty thousand.  A .7z costs whatever its
  * largest folder declares, which is anything from 64 KB to 64 MB for two
  * archives that look identical in a listing.  A RAR costs its window - now
- * read from the archive rather than assumed to be RAR's 4 MB maximum - plus,
- * when it is not solid, one whole member held twice.
+ * read from the archive rather than assumed to be RAR's 4 MB maximum - plus
+ * one member's packed bytes.
  *
  * The spread WITHIN a format is wider than the spread between formats, so a
  * per-format rule would be wrong in both directions at once.  These weigh an

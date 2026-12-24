@@ -131,54 +131,57 @@ static int PwToUtf8( const char *pw, uint8_t out[ AC_MAX_PW_UTF8 ] )
 /*===========================================================================
  * ZipCrypto - PKWARE traditional encryption
  *
- * Three 32-bit registers stirred by CRC-32.  Note that the CRC step here is
- * the RAW table step with no pre- or post-inversion, which is exactly what
- * Crc32Update does for a single byte: table[(crc ^ b) & 0xFF] ^ (crc >> 8).
- * Reusing it rather than copying the table in is not just tidiness - it means
- * there is one CRC table in the image, which on a 286-era DOS build is 1K of
- * real estate worth caring about.
+ * Three 32-bit registers stirred by CRC-32.  The CRC step here is the RAW
+ * table step with no pre- or post-inversion, taken from CRC32.C's table so
+ * the image holds one.  Every byte takes two of them, so they are written
+ * out inline rather than called.
  *===========================================================================*/
 
-static void ZcUpdate( ZipCryptState *zc, uint8_t c )
-{
-    uint8_t t;
+#define ZC_CRC( k, b )  ( g_crc32Table[( (k) ^ (b) ) & 0xFF] ^ ( (k) >> 8 ) )
 
-    zc->k[0] = Crc32Update( zc->k[0], &c, 1 );
-    zc->k[1] = ( zc->k[1] + ( zc->k[0] & 0xFF ) ) * 134775813UL + 1;
-    t        = (uint8_t)( zc->k[1] >> 24 );
-    zc->k[2] = Crc32Update( zc->k[2], &t, 1 );
-}
+/* Stir one plaintext byte into the three keys. */
+#define ZC_STIR( k0, k1, k2, c )                              \
+    do {                                                      \
+        k0 = ZC_CRC( k0, c );                                 \
+        k1 = ( k1 + ( k0 & 0xFF ) ) * 134775813UL + 1;        \
+        k2 = ZC_CRC( k2, k1 >> 24 );                          \
+    } while ( 0 )
 
 void ZipCryptInit( ZipCryptState *zc, const char *pw )
 {
     const uint8_t *p = (const uint8_t *)pw;
 
+    (void)Crc32Init();                       /* fills g_crc32Table */
     zc->k[0] = 0x12345678UL;
     zc->k[1] = 0x23456789UL;
     zc->k[2] = 0x34567890UL;
 
     while ( *p )
-        ZcUpdate( zc, *p++ );
-}
-
-/* The key-stream byte, from the low 16 bits of k[2]. */
-static uint8_t ZcByte( ZipCryptState *zc )
-{
-    uint16_t temp = (uint16_t)( ( zc->k[2] | 2 ) & 0xFFFF );
-
-    return (uint8_t)( ( ( uint32_t)temp * ( temp ^ 1 ) ) >> 8 );
+    {
+        ZC_STIR( zc->k[0], zc->k[1], zc->k[2], *p );
+        p++;
+    }
 }
 
 void ZipCryptDecrypt( ZipCryptState *zc, uint8_t *buf, uint32_t len )
 {
+    uint32_t k0 = zc->k[0], k1 = zc->k[1], k2 = zc->k[2];
+    uint32_t temp, c;
+
     while ( len-- )
     {
-        /* Decrypt, THEN stir the plaintext back in - the state advances on
-         * what the file said, not on what was on the disk. */
-        *buf = (uint8_t)( *buf ^ ZcByte( zc ) );
-        ZcUpdate( zc, *buf );
+        /* The key-stream byte comes from the low 16 bits of k2.  Decrypt,
+         * THEN stir the plaintext back in - the state advances on what the
+         * file said, not on what was on the disk. */
+        temp = ( k2 | 2 ) & 0xFFFF;
+        c    = ( *buf ^ ( ( temp * ( temp ^ 1 ) ) >> 8 ) ) & 0xFF;
+        *buf = (uint8_t)c;
+        ZC_STIR( k0, k1, k2, c );
         buf++;
     }
+    zc->k[0] = k0;
+    zc->k[1] = k1;
+    zc->k[2] = k2;
 }
 
 int ZipCryptCheck( const uint8_t hdr12[12], uint32_t crc, uint16_t modTime,
@@ -260,9 +263,9 @@ void AesCtrXor( AesCtrState *s, uint8_t *buf, uint32_t len )
 /*===========================================================================
  * AES-CBC decryption
  *
- * AES.C has an aes_cbc_decrypt, but it takes the IV by value and cannot carry
- * it from one call to the next, so it can only do a whole buffer at once.  A
- * 7z folder can be larger than memory, so we need the streaming form.
+ * AES.C deciphers one block at a time (aes_decrypt); the CBC chaining is done
+ * here, with the IV carried from one call to the next, because a 7z folder can
+ * be larger than memory and has to be deciphered a piece at a time.
  *===========================================================================*/
 
 int AesCbcInit( AesCbcState *s, const uint8_t *key, int keyBytes,
@@ -295,35 +298,111 @@ void AesCbcDecrypt( AesCbcState *s, uint8_t *buf, uint32_t len )
 }
 
 /*===========================================================================
- * Streaming HMAC-SHA1 (RFC 2104)
+ * HMAC (RFC 2104)
  *
  *   HMAC(K, m) = H( (K ^ opad) || H( (K ^ ipad) || m ) )
  *
- * The inner hash runs as the data streams past; the outer one waits in opad
- * until the end.  Keys longer than the 64-byte block are hashed first - which
- * never happens here, since every key we pass is 16 or 32 bytes, but leaving
- * the case out would make this subtly not-HMAC and someone would reuse it.
+ * Keys longer than the 64-byte block are hashed first - which never happens
+ * here, since every key we pass is 16 or 32 bytes, but leaving the case out
+ * would make this subtly not-HMAC and someone would reuse it.
+ *
+ * Both pad blocks are hashed once, when the key is set, and the two hash
+ * states kept: each HMAC after that starts from copies of them.  That is the
+ * same HMAC as SHA.C's hmac_sha1/hmac_sha256, which hash both pads on every
+ * call - half the work of each one, and PBKDF2 makes thousands of them under
+ * one key.
  *===========================================================================*/
 
-void HmacSha1Init( HmacSha1Ctx *h, const uint8_t *key, int keyLen )
+/* The key's two pad blocks, K ^ ipad and K ^ opad. */
+static void HmacPads( int use256, const uint8_t *key, int keyLen,
+                      uint8_t ipad[64], uint8_t opad[64] )
 {
-    uint8_t k[64], ipad[64];
+    uint8_t k[64];
     int     i;
 
     memset( k, 0, 64 );
     if ( keyLen > 64 )
-        sha1( key, (unsigned)keyLen, k );       /* long key: hash it down */
+    {
+        if ( use256 ) sha256( key, (unsigned)keyLen, k );   /* long key: hash it down */
+        else          sha1( key, (unsigned)keyLen, k );
+    }
     else
+    {
         memcpy( k, key, keyLen );
-
+    }
     for ( i = 0; i < 64; i++ )
     {
-        ipad[i]    = (uint8_t)( k[i] ^ 0x36 );
-        h->opad[i] = (uint8_t)( k[i] ^ 0x5C );
+        ipad[i] = (uint8_t)( k[i] ^ 0x36 );
+        opad[i] = (uint8_t)( k[i] ^ 0x5C );
     }
+}
 
+/* One key, many messages: PBKDF2's HMAC. */
+typedef struct {
+    int use256;
+    union { SHA1_CTX s1; SHA256_CTX s256; } inner, outer;
+} HmacKey;
+
+static void HmacKeySet( HmacKey *hk, int use256, const uint8_t *key, int keyLen )
+{
+    uint8_t ipad[64], opad[64];
+
+    HmacPads( use256, key, keyLen, ipad, opad );
+    hk->use256 = use256;
+    if ( use256 )
+    {
+        sha256_init( &hk->inner.s256 );
+        sha256_update( &hk->inner.s256, ipad, 64 );
+        sha256_init( &hk->outer.s256 );
+        sha256_update( &hk->outer.s256, opad, 64 );
+    }
+    else
+    {
+        sha1_init( &hk->inner.s1 );
+        sha1_update( &hk->inner.s1, ipad, 64 );
+        sha1_init( &hk->outer.s1 );
+        sha1_update( &hk->outer.s1, opad, 64 );
+    }
+}
+
+/* HMAC of msg under the key: 20 bytes into out, or 32 with SHA-256. */
+static void HmacKeyRun( const HmacKey *hk, const uint8_t *msg, int msgLen,
+                        uint8_t *out )
+{
+    uint8_t inner[32];
+
+    if ( hk->use256 )
+    {
+        SHA256_CTX c = hk->inner.s256;
+
+        sha256_update( &c, msg, (unsigned)msgLen );
+        sha256_final( &c, inner );
+        c = hk->outer.s256;
+        sha256_update( &c, inner, 32 );
+        sha256_final( &c, out );
+    }
+    else
+    {
+        SHA1_CTX c = hk->inner.s1;
+
+        sha1_update( &c, msg, (unsigned)msgLen );
+        sha1_final( &c, inner );
+        c = hk->outer.s1;
+        sha1_update( &c, inner, 20 );
+        sha1_final( &c, out );
+    }
+}
+
+/*---- Streaming HMAC-SHA1: the inner hash runs as the data streams past -----*/
+void HmacSha1Init( HmacSha1Ctx *h, const uint8_t *key, int keyLen )
+{
+    uint8_t ipad[64], opad[64];
+
+    HmacPads( 0, key, keyLen, ipad, opad );
     sha1_init( &h->ctx );
     sha1_update( &h->ctx, ipad, 64 );
+    sha1_init( &h->outer );
+    sha1_update( &h->outer, opad, 64 );
 }
 
 void HmacSha1Update( HmacSha1Ctx *h, const void *data, unsigned len )
@@ -334,11 +413,9 @@ void HmacSha1Update( HmacSha1Ctx *h, const void *data, unsigned len )
 void HmacSha1Final( HmacSha1Ctx *h, uint8_t out[20] )
 {
     uint8_t  inner[20];
-    SHA1_CTX o;
+    SHA1_CTX o = h->outer;
 
     sha1_final( &h->ctx, inner );
-    sha1_init( &o );
-    sha1_update( &o, h->opad, 64 );
     sha1_update( &o, inner, 20 );
     sha1_final( &o, out );
 }
@@ -357,10 +434,12 @@ static void Pbkdf2Core( int sha256, const uint8_t *pw, int pwLen,
     uint8_t  U[32], Un[32], T[32];
     int      hLen = sha256 ? 32 : 20;
     uint32_t blk  = 1;
+    HmacKey  hk;
 
     if ( saltLen > AC_MAX_SALT )
         saltLen = AC_MAX_SALT;
     memcpy( sb, salt, saltLen );
+    HmacKeySet( &hk, sha256, pw, pwLen );
 
     while ( outLen > 0 )
     {
@@ -375,21 +454,15 @@ static void Pbkdf2Core( int sha256, const uint8_t *pw, int pwLen,
         sb[ saltLen + 2 ] = (uint8_t)( blk >> 8  );
         sb[ saltLen + 3 ] = (uint8_t)( blk       );
 
-        if ( sha256 )
-            hmac_sha256( pw, pwLen, sb, saltLen + 4, U );
-        else
-            hmac_sha1( pw, pwLen, sb, saltLen + 4, U );
+        HmacKeyRun( &hk, sb, saltLen + 4, U );
         memcpy( T, U, hLen );
 
         for ( j = 1; j < iter; j++ )
         {
-            /* Into a separate buffer: hmac_* makes no promise that its output
-             * may alias its input, and relying on one that happens to hold
-             * today is how a crypto bug gets planted for later. */
-            if ( sha256 )
-                hmac_sha256( pw, pwLen, U, hLen, Un );
-            else
-                hmac_sha1( pw, pwLen, U, hLen, Un );
+            /* Into a separate buffer: HmacKeyRun makes no promise that its
+             * output may alias its input, and relying on one that happens to
+             * hold today is how a crypto bug gets planted for later. */
+            HmacKeyRun( &hk, U, hLen, Un );
             memcpy( U, Un, hLen );
 
             for ( i = 0; i < hLen; i++ )
@@ -547,11 +620,13 @@ void Rar5DeriveKeys( const char *pw, const uint8_t salt[16], int kdfCount,
     uint8_t  pwUtf8[ AC_MAX_PW_UTF8 ];      /* RAR5 keys from UTF-8 */
     int      pwLen = PwToUtf8( pw, pwUtf8 );
     int      i, k;
+    HmacKey  hk;
 
     memcpy( sb, salt, 16 );
     sb[16] = 0; sb[17] = 0; sb[18] = 0; sb[19] = 1;   /* INT(1), big-endian */
 
-    hmac_sha256( pwUtf8, pwLen, sb, 20, U );
+    HmacKeySet( &hk, 1, pwUtf8, pwLen );
+    HmacKeyRun( &hk, sb, 20, U );
     memcpy( Fn, U, 32 );                    /* the chain after one iteration */
 
     /* The first leg is 2^kdfCount MINUS ONE more, because the iteration above
@@ -573,7 +648,7 @@ void Rar5DeriveKeys( const char *pw, const uint8_t salt[16], int kdfCount,
 
         for ( j = 0; j < counts[i]; j++ )
         {
-            hmac_sha256( pwUtf8, pwLen, U, 32, Un );
+            HmacKeyRun( &hk, U, 32, Un );
             memcpy( U, Un, 32 );
             for ( k = 0; k < 32; k++ )
                 Fn[k] ^= U[k];

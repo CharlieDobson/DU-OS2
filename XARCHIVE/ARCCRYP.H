@@ -148,7 +148,7 @@ void AesCbcDecrypt( AesCbcState *s, uint8_t *buf, uint32_t len );
  *--------------------------------------------------------------------------*/
 typedef struct {
     SHA1_CTX ctx;               /* running inner hash                       */
-    uint8_t  opad[64];          /* kept for the outer hash at the end       */
+    SHA1_CTX outer;             /* the outer hash, its key block hashed     */
 } HmacSha1Ctx;
 
 void HmacSha1Init( HmacSha1Ctx *h, const uint8_t *key, int keyLen );

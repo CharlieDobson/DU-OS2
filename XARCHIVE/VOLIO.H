@@ -88,7 +88,4 @@ int    VolGetc( VolFile *v );
  * them throw away a perfectly good first sixth. */
 int    VolIsSet( VolFile *v );
 
-/* The first volume's path, for messages. */
-const char *VolPath( VolFile *v );
-
 #endif /* VOLIO_H */

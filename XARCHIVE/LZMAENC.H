@@ -91,4 +91,33 @@ int    Lzma2Encode( const LzmaEncProps *props,
                     LzmaEncProgress prog, void *progUser,
                     uint32_t *inTotal, uint32_t *outTotal );
 
+/*---- The range coder on its own -------------------------------------------
+ * For SZWRITE's BCJ2 encoder, which codes one bit per branch opcode in the
+ * coder LZMA uses.  Probabilities are 11-bit and start at 1024.  The bytes
+ * go to 'write' one 'buf' (of 'bufSize' bytes) at a time; LzmaRcEnd pushes
+ * out the rest.  'low' is 32 bits and a carry flag, since MSVC 2.2 has no
+ * 64-bit integer; the first byte out is the zero every LZMA stream starts
+ * with.
+ *-------------------------------------------------------------------------- */
+typedef struct {
+    uint32_t     low;
+    uint32_t     carry;       /* bit 32 of the SDK's 64-bit 'low'           */
+    uint32_t     range;
+    uint8_t      cache;
+    uint32_t     cacheSize;
+    uint8_t     *buf;
+    uint32_t     bufSize;
+    uint32_t     bufPos;
+    uint32_t     written;
+    LzmaEncWrite write;       /* NULL for LZMA2: 'buf' holds one chunk      */
+    void        *user;
+    int          failed;
+    int          overflow;    /* an LZMA2 chunk outgrew 'buf' (LZMAENC.C)   */
+} LzmaRangeEnc;
+
+void   LzmaRcStart( LzmaRangeEnc *rc, uint8_t *buf, uint32_t bufSize,
+                    LzmaEncWrite write, void *user );
+void   LzmaRcBit( LzmaRangeEnc *rc, uint16_t *prob, unsigned bit );
+void   LzmaRcEnd( LzmaRangeEnc *rc );
+
 #endif /* LZMAENC_H */

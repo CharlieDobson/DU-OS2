@@ -36,14 +36,14 @@ typedef struct RarArchive RarArchive;
 
 /* Open and parse the block headers.  *out must be released with RarClose().
  * Returns SZ_OK or an SZ_ERR_* code (SZ_ERR_SIG if not a RAR archive,
- * SZ_ERR_UNSUPPORTED for RAR5 until that container is implemented). */
-int  RarOpen( const char *path, RarArchive **out );
-
-/* Open with a password already in hand.  Needed for -hp archives, where the
- * block chain past the main header is enciphered and there is no directory to
- * read without it: RarOpen on one of those returns SZ_ERR_PASSWORD, and a
- * wrong password here returns SZ_ERR_BADPASS - encrypted headers carry a CRC,
- * so unlike encrypted entry data they can say so straight away. */
+ * SZ_ERR_UNSUPPORTED for RAR5 until that container is implemented).
+ *
+ * 'pw' is a password already in hand, or NULL.  One is needed for -hp
+ * archives, where the block chain past the main header is enciphered and
+ * there is no directory to read without it: with no password one of those
+ * returns SZ_ERR_PASSWORD, and a wrong password returns SZ_ERR_BADPASS -
+ * encrypted headers carry a CRC, so unlike encrypted entry data they can say
+ * so straight away. */
 int  RarOpenPw( const char *path, const char *pw, RarArchive **out );
 
 
@@ -64,7 +64,6 @@ int  RarExtractItems( RarArchive *r, const int *indices, int count,
  * decryption returns SZ_ERR_BADPASS.  Passwords over 28 characters take the
  * RAR 2.9 "broken SHA-1" path - see ARCCRYP.H. */
 void RarSetPassword( RarArchive *r, const char *pw );
-int  RarEntryEncrypted( RarArchive *r, int index );
 int  RarNeedsPassword( RarArchive *r );
 
 /* The archive comment, or NULL when there is none or it is PACKED rather than

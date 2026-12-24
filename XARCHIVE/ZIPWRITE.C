@@ -48,8 +48,6 @@ static int PutBytes( ZipOut *o, const void *p, uint32_t n )
     return !o->failed;
 }
 
-static void Put16( uint8_t *p, uint32_t v ) { p[0] = (uint8_t)v; p[1] = (uint8_t)( v >> 8 ); }
-static void Put32( uint8_t *p, uint32_t v ) { Put16( p, v & 0xFFFF ); Put16( p + 2, v >> 16 ); }
 
 static int DeflSink( void *user, const uint8_t *data, uint32_t len )
 {
@@ -79,17 +77,17 @@ static void LocalHeader( uint8_t *h, const CompEntry *e, unsigned nameLen )
     unsigned ver = ( e->method == 8 ) ? ZIP_VER_DEFLATE : ZIP_VER_STORE;
     if ( e->isDir ) ver = ZIP_VER_DEFLATE;
 
-    Put32( h,      0x04034B50UL );
-    Put16( h + 4,  ver );
-    Put16( h + 6,  ( e->method == 8 ) ? ZIP_FLAG_MAX : 0 );
-    Put16( h + 8,  e->method );
-    Put16( h + 10, e->dosTime );
-    Put16( h + 12, e->dosDate );
-    Put32( h + 14, e->crc );
-    Put32( h + 18, e->packed );
-    Put32( h + 22, e->realSize );
-    Put16( h + 26, nameLen );
-    Put16( h + 28, 0 );
+    ArcPut32( h,      0x04034B50UL );
+    ArcPut16( h + 4,  ver );
+    ArcPut16( h + 6,  ( e->method == 8 ) ? ZIP_FLAG_MAX : 0 );
+    ArcPut16( h + 8,  e->method );
+    ArcPut16( h + 10, e->dosTime );
+    ArcPut16( h + 12, e->dosDate );
+    ArcPut32( h + 14, e->crc );
+    ArcPut32( h + 18, e->packed );
+    ArcPut32( h + 22, e->realSize );
+    ArcPut16( h + 26, nameLen );
+    ArcPut16( h + 28, 0 );
 }
 
 static int WriteLocal( ZipOut *o, const CompEntry *e, const char *name )
@@ -101,26 +99,32 @@ static int WriteLocal( ZipOut *o, const CompEntry *e, const char *name )
     return PutBytes( o, name, n );
 }
 
-/* Copy the source to the archive unchanged, 'want' bytes or to its end,
- * keeping the CRC and the count.  0 on a read error. */
+/* Copy the source to the archive unchanged, from the 'got' bytes already in
+ * buf to its end, keeping the CRC and the count.  SZ_ERR_CANCEL when the
+ * user stops it, SZ_ERR_READ on a read error. */
 static int CopyStored( ArcCompJob *j, ZipOut *o, FILE *src, uint8_t *buf,
-                       CompEntry *e, int idx, const char *name )
+                       size_t got, CompEntry *e, int idx, const char *name )
 {
     uint32_t crc = Crc32Init(), total = 0;
-    size_t n;
+    int      rc = SZ_OK;
 
-    while ( ( n = fread( buf, 1, COMP_IOBUF, src ) ) > 0 )
+    while ( got > 0 )
     {
-        crc = Crc32Update( crc, buf, (uint32_t)n );
-        total += (uint32_t)n;
-        j->doneBytes += (uint32_t)n;
-        if ( !PutBytes( o, buf, (uint32_t)n ) ) break;
-        if ( !CompProgress( j, idx, (int)j->nOrder, name ) ) break;
+        crc = Crc32Update( crc, buf, (uint32_t)got );
+        total += (uint32_t)got;
+        j->doneBytes += (uint32_t)got;
+        if ( !PutBytes( o, buf, (uint32_t)got ) ) break;
+        if ( !CompProgress( j, idx, (int)j->nOrder, name ) )
+        {
+            rc = SZ_ERR_CANCEL;
+            break;
+        }
+        got = fread( buf, 1, COMP_IOBUF, src );
     }
     e->crc = Crc32Done( crc );
-    e->realSize = total;
-    e->packed = total;
-    return !ferror( src );
+    e->realSize = e->packed = total;
+    if ( ferror( src ) ) rc = SZ_ERR_READ;
+    return rc;
 }
 
 int ZipWriteArchive( ArcCompJob *j, FILE *f )
@@ -208,8 +212,8 @@ int ZipWriteArchive( ArcCompJob *j, FILE *f )
                 fseek( f, dataStart, SEEK_SET );
                 fseek( src, 0, SEEK_SET );
                 e->method = 0;
-                if ( !CopyStored( j, &o, src, buf, e, (int)k, CompStoredName( j, e ) ) )
-                    rc = SZ_ERR_READ;
+                rc = CopyStored( j, &o, src, buf, fread( buf, 1, COMP_IOBUF, src ),
+                                 e, (int)k, CompStoredName( j, e ) );
             }
             else if ( ferror( src ) )
                 rc = SZ_ERR_READ;
@@ -217,23 +221,8 @@ int ZipWriteArchive( ArcCompJob *j, FILE *f )
         else
         {
             /* Stored from the start: the first buffer is already read. */
-            uint32_t crc = Crc32Init(), total = 0;
-            while ( got > 0 )
-            {
-                crc = Crc32Update( crc, buf, (uint32_t)got );
-                total += (uint32_t)got;
-                j->doneBytes += (uint32_t)got;
-                if ( !PutBytes( &o, buf, (uint32_t)got ) ) break;
-                if ( !CompProgress( j, (int)k, (int)j->nOrder, CompStoredName( j, e ) ) )
-                {
-                    rc = SZ_ERR_CANCEL;
-                    break;
-                }
-                got = fread( buf, 1, COMP_IOBUF, src );
-            }
-            e->crc = Crc32Done( crc );
-            e->realSize = e->packed = total;
-            if ( ferror( src ) ) rc = SZ_ERR_READ;
+            rc = CopyStored( j, &o, src, buf, got, e, (int)k,
+                             CompStoredName( j, e ) );
         }
         fclose( src );
 
@@ -273,37 +262,37 @@ int ZipWriteArchive( ArcCompJob *j, FILE *f )
             if ( e->state != CS_DONE ) continue;
             ZipName( j, e, name, sizeof( name ) );
             n = (unsigned)strlen( name );
-            Put32( c,      0x02014B50UL );
-            Put16( c + 4,  ZIP_VER_MADE );
-            Put16( c + 6,  ( e->method == 8 || e->isDir ) ? ZIP_VER_DEFLATE : ZIP_VER_STORE );
-            Put16( c + 8,  ( e->method == 8 ) ? ZIP_FLAG_MAX : 0 );
-            Put16( c + 10, e->method );
-            Put16( c + 12, e->dosTime );
-            Put16( c + 14, e->dosDate );
-            Put32( c + 16, e->crc );
-            Put32( c + 20, e->packed );
-            Put32( c + 24, e->realSize );
-            Put16( c + 28, n );
-            Put16( c + 30, 0 );                       /* extra    */
-            Put16( c + 32, 0 );                       /* comment  */
-            Put16( c + 34, 0 );                       /* disk     */
-            Put16( c + 36, e->text ? 1 : 0 );         /* internal: text */
-            Put32( c + 38, e->attr & 0xFF );          /* external: DOS bits */
-            Put32( c + 42, e->offset );
+            ArcPut32( c,      0x02014B50UL );
+            ArcPut16( c + 4,  ZIP_VER_MADE );
+            ArcPut16( c + 6,  ( e->method == 8 || e->isDir ) ? ZIP_VER_DEFLATE : ZIP_VER_STORE );
+            ArcPut16( c + 8,  ( e->method == 8 ) ? ZIP_FLAG_MAX : 0 );
+            ArcPut16( c + 10, e->method );
+            ArcPut16( c + 12, e->dosTime );
+            ArcPut16( c + 14, e->dosDate );
+            ArcPut32( c + 16, e->crc );
+            ArcPut32( c + 20, e->packed );
+            ArcPut32( c + 24, e->realSize );
+            ArcPut16( c + 28, n );
+            ArcPut16( c + 30, 0 );                       /* extra    */
+            ArcPut16( c + 32, 0 );                       /* comment  */
+            ArcPut16( c + 34, 0 );                       /* disk     */
+            ArcPut16( c + 36, e->text ? 1 : 0 );         /* internal: text */
+            ArcPut32( c + 38, e->attr & 0xFF );          /* external: DOS bits */
+            ArcPut32( c + 42, e->offset );
             PutBytes( &o, c, 46 );
             PutBytes( &o, name, n );
         }
         cdSize = (uint32_t)ftell( f ) - cdStart;
         {
             uint8_t z[22];
-            Put32( z,      0x06054B50UL );
-            Put16( z + 4,  0 );
-            Put16( z + 6,  0 );
-            Put16( z + 8,  nCentral );
-            Put16( z + 10, nCentral );
-            Put32( z + 12, cdSize );
-            Put32( z + 16, cdStart );
-            Put16( z + 20, 0 );
+            ArcPut32( z,      0x06054B50UL );
+            ArcPut16( z + 4,  0 );
+            ArcPut16( z + 6,  0 );
+            ArcPut16( z + 8,  nCentral );
+            ArcPut16( z + 10, nCentral );
+            ArcPut32( z + 12, cdSize );
+            ArcPut32( z + 16, cdStart );
+            ArcPut16( z + 20, 0 );
             PutBytes( &o, z, 22 );
         }
         if ( fflush( f ) != 0 ) o.failed = 1;

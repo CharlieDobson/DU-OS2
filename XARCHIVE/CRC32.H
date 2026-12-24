@@ -17,4 +17,9 @@ uint32_t Crc32Done( uint32_t crc );
 /* One-shot helper: CRC of a single buffer. */
 uint32_t Crc32Calc( const void *data, uint32_t len );
 
+/* The table, for code that takes one raw step at a time (ZipCrypto's keys,
+ * the LZMA match finder's hash): crc = g_crc32Table[(uint8_t)( crc ^ b )] ^
+ * ( crc >> 8 ).  Filled by the first Crc32Init(). */
+extern uint32_t g_crc32Table[256];
+
 #endif /* CRC32_H */

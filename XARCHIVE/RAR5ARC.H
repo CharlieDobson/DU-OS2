@@ -38,12 +38,11 @@ typedef struct {
 
 typedef struct Rar5Archive Rar5Archive;
 
-int  Rar5Open( const char *path, Rar5Archive **out );
-
-/* Open with a password already in hand, for -hp archives whose block chain is
- * enciphered past the crypt header - Rar5Open on one of those returns
- * SZ_ERR_PASSWORD.  A wrong password returns SZ_ERR_BADPASS, settled by the
- * check value in the crypt header before anything is decrypted. */
+/* Open, with a password already in hand or NULL.  One is needed for -hp
+ * archives, whose block chain is enciphered past the crypt header: with no
+ * password one of those returns SZ_ERR_PASSWORD.  A wrong password returns
+ * SZ_ERR_BADPASS, settled by the check value in the crypt header before
+ * anything is decrypted. */
 int  Rar5OpenPw( const char *path, const char *pw, Rar5Archive **out );
 
 int  Rar5NumEntries( Rar5Archive *r );
@@ -73,12 +72,12 @@ int  Rar5DeleteWrite( Rar5Archive *r, const uint8_t *del, FILE *out,
  *
  * Encrypted HEADERS (WinRAR -hp) are handled too: the archive carries a crypt
  * header in the clear with one salt for the whole block chain, and everything
- * after it is enciphered.  Rar5Open returns SZ_ERR_PASSWORD for one of those -
- * distinguishable from SZ_ERR_UNSUPPORTED, so a front end knows to prompt
- * rather than give up - and Rar5OpenPw takes the password.
+ * after it is enciphered.  Rar5OpenPw with no password returns SZ_ERR_PASSWORD
+ * for one of those - distinguishable from SZ_ERR_UNSUPPORTED, so a front end
+ * knows to prompt rather than give up - and takes the password on the next
+ * call.
  *--------------------------------------------------------------------------*/
 void Rar5SetPassword( Rar5Archive *r, const char *pw );
-int  Rar5EntryEncrypted( Rar5Archive *r, int index );
 int  Rar5NeedsPassword( Rar5Archive *r );
 
 #endif /* RAR5ARC_H */

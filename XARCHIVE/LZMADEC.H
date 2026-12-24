@@ -90,4 +90,47 @@ int Lzma2DecodeStream( uint8_t dictProp,
                        uint32_t unpackSize, uint32_t dictSize,
                        LzmaEmit emit, void *emitUser );
 
+/* LZMADEC.C's input and range decoder are declared here so that SZARC's BCJ2
+ * stage can hold one (LzmaBitDec, below). */
+
+/*---- Compressed input ---------------------------------------------------- *
+ * Either a buffer the caller already holds (read == NULL) or a callback that
+ * refills a staging buffer.  'remaining' is what is left of the declared
+ * packed size, so a corrupt stream cannot read past its own data.
+ *-------------------------------------------------------------------------- */
+typedef struct {
+    LzmaRead       read;       /* NULL: the whole stream is already in memory */
+    void          *user;
+    const uint8_t *p, *end;    /* bytes available right now                   */
+    uint8_t       *stage;      /* owned when read != NULL                     */
+    uint32_t       remaining;  /* packed bytes not yet pulled from 'read'     */
+} CIn;
+
+/*---- Range decoder -------------------------------------------------------- *
+ * 'avail' is this range-coded stream's byte budget: the whole packed size for
+ * LZMA1, one chunk's packed size for LZMA2.
+ *-------------------------------------------------------------------------- */
+typedef struct {
+    CIn        *in;
+    uint32_t    avail;
+    uint32_t    range;
+    uint32_t    code;
+    int         corrupted;
+} CRangeDec;
+
+/*---- The range decoder on its own ------------------------------------------
+ * For SZARC's BCJ2 stage, which decodes one bit per branch opcode from a
+ * control stream it holds whole.  LzmaBitStart returns 0 when the stream is
+ * shorter than the five bytes that start it.  LzmaBitGet decodes a bit
+ * against an 11-bit probability (start them at 1024): 0 or 1, or -1 once
+ * the stream has run out.
+ *-------------------------------------------------------------------------- */
+typedef struct {
+    CIn       in;
+    CRangeDec rc;
+} LzmaBitDec;
+
+int LzmaBitStart( LzmaBitDec *d, const uint8_t *src, uint32_t len );
+int LzmaBitGet( LzmaBitDec *d, uint16_t *prob );
+
 #endif /* LZMADEC_H */

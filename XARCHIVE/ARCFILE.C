@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <direct.h>      /* _mkdir: ArcMakeDirs */
 
 #include "arcfile.h"
 #include "numfmt.h"
@@ -384,7 +385,7 @@ int ArcMemStartupOk( uint32_t *haveKB, uint32_t *needKB )
  * files or twenty thousand.  A .7z needs whatever its largest folder
  * declares as a dictionary - 193 KB to 65,664 KB across the fixtures here,
  * for archives that look identical in a listing.  A RAR needs its window
- * plus, when it is not solid, one whole member in memory twice over.
+ * plus one member's packed bytes.
  *
  * So the check cannot live at startup, where nothing is known, and it cannot
  * live per format, because the spread WITHIN a format is far wider than the
@@ -1238,9 +1239,11 @@ uint32_t ArcCommentText( ArcFile *a, char *buf, uint32_t bufLen )
     return need;
 }
 
-void ArcClose( ArcFile *a )
+/* Let go of the archive's files: ArcClose, and a delete before the new
+ * archive takes the old one's place.  'a' is left empty (FMT_NONE) until
+ * DelReopen fills it again. */
+static void DropParts( ArcFile *a )
 {
-    if ( !a ) return;
     if ( a->fmt == FMT_7Z )        SzClose( a->sz );
     else if ( a->fmt == FMT_RAR )  RarClose( a->rar );
     else if ( a->fmt == FMT_RAR5 ) Rar5Close( a->rar5 );
@@ -1248,6 +1251,15 @@ void ArcClose( ArcFile *a )
     else if ( a->fmt == FMT_CAB )  CabClose( a->cab );
     else if ( a->fmt == FMT_MSLZ ) MslzClose( a->mslz );
     else if ( a->fmt == FMT_ZIP )  ZipClose( a->zip );
+    a->sz   = NULL;  a->zip = NULL;  a->rar  = NULL;  a->rar5 = NULL;
+    a->disk = NULL;  a->cab = NULL;  a->mslz = NULL;
+    a->fmt  = FMT_NONE;
+}
+
+void ArcClose( ArcFile *a )
+{
+    if ( !a ) return;
+    DropParts( a );
     free( a );
 }
 
@@ -1825,6 +1837,14 @@ typedef struct SnNode {
 static SnNode *g_snMap[SN_BUCKETS];    /* (parent, stored name) -> short name */
 static SnNode *g_snUsed[SN_BUCKETS];   /* (parent, short name)  -> stored name*/
 
+/* Where the ~N count of each (parent, base, extension) has got to: the last N
+ * handed out, as decimal text, so that the next long name with the same base
+ * starts counting there instead of at 1 - a folder of IMG_2026...JPG names
+ * was n*n/2 tries.  Only used while g_snNumOk says every name handed out so
+ * far is in both tables above; see SnNumber. */
+static SnNode *g_snNext[SN_BUCKETS];   /* (parent, BASE \x02 EXT) -> last N   */
+static int     g_snNumOk = 1;
+
 static int SnUpper( int c )
 {
     return ( c >= 'a' && c <= 'z' ) ? c - 'a' + 'A' : c;
@@ -1863,13 +1883,14 @@ static SnNode *SnFind( SnNode **tab, const char *key )
 }
 
 /* Best effort: a failed allocation costs the memory of the decision, not the
- * extraction - the worst that happens is a name gets decided twice. */
-static void SnAdd( SnNode **tab, const char *key, const char *val )
+ * extraction - the worst that happens is a name gets decided twice.  0 when
+ * the allocation failed. */
+static int SnAdd( SnNode **tab, const char *key, const char *val )
 {
     unsigned h = SnHash( key );
     SnNode  *n = (SnNode *)malloc( sizeof( SnNode ) );
 
-    if ( !n ) return;
+    if ( !n ) return 0;
     n->key = (char *)malloc( strlen( key ) + 1 );
     n->val = val ? (char *)malloc( strlen( val ) + 1 ) : NULL;
     if ( !n->key || ( val && !n->val ) )
@@ -1877,12 +1898,13 @@ static void SnAdd( SnNode **tab, const char *key, const char *val )
         free( n->key );
         free( n->val );
         free( n );
-        return;
+        return 0;
     }
     strcpy( n->key, key );
     if ( val ) strcpy( n->val, val );
     n->next = tab[h];
     tab[h]  = n;
+    return 1;
 }
 
 static void SnClear( SnNode **tab )
@@ -1910,6 +1932,11 @@ static void SnClear( SnNode **tab )
 static int g_nameVerdict = ARC_NAME_OK;
 static int g_snAbort     = 0;
 
+/* The folder ArcMakeDirs last made sure of: files that land in the folder
+ * the one before landed in cost no _mkdir.  ArcResetNames clears it at the
+ * start of each extraction, the only time a folder could have gone. */
+static char g_dirDone[SZ_MAX_NAME * 4];
+
 int ArcNameVerdict( void )
 {
     return g_snAbort ? ARC_NAME_ABORT : g_nameVerdict;
@@ -1919,8 +1946,11 @@ void ArcResetNames( void )
 {
     SnClear( g_snMap );
     SnClear( g_snUsed );
+    SnClear( g_snNext );
+    g_snNumOk     = 1;
     g_nameVerdict = ARC_NAME_OK;
     g_snAbort     = 0;
+    g_dirDone[0]  = '\0';
 }
 
 /* Give the registry's memory back the moment the extraction that needed it has
@@ -1938,6 +1968,8 @@ static void SnRelease( void )
 {
     SnClear( g_snMap );
     SnClear( g_snUsed );
+    SnClear( g_snNext );
+    g_snNumOk = 1;
 }
 
 /* The 8.3 name one stored component gets inside one destination folder.
@@ -1997,13 +2029,97 @@ static int SnNameFree( const char *parent, const char *comp, const char *orig )
     return ( !hit || SnSameName( hit->val, orig ) );
 }
 
+/* The ~N tail runs from ~1 to ~999999. */
+#define SN_TAIL_LIMIT 1000000
+
+/* The key g_snNext keeps a (parent, base, extension) under. */
+static void SnNextKey( char *key, int keySize, const char *parent,
+                       const char *base, const char *ext )
+{
+    char name[16];                      /* 8 + the \x02 + 3 + the NUL */
+
+    lstrcpy( name, base );
+    lstrcat( name, "\x02" );
+    lstrcat( name, ext );
+    SnKey( key, keySize, parent, name );
+}
+
+/* Number 'base' and 'ext' with the first ~N that is free in 'parent' or
+ * already belongs to 'orig', into 'comp'.  Returns N, or 0 when all of them
+ * are taken - 'comp' then holds the last one tried, as it always has.
+ *
+ * Counting starts after the last N handed out for the same base and
+ * extension.  Every N up to that one was taken when it was passed or handed
+ * out then, and a name handed out stays in g_snUsed until the extraction
+ * ends, so those are still taken; the first free N is the one counting from
+ * 1 finds.  That holds only while every name handed out is in g_snUsed and
+ * every stored name that got one is in g_snMap (a stored name not in g_snMap
+ * would count again from 1 and find its own name free) - g_snNumOk says so,
+ * and a failed allocation clears it for the rest of the extraction. */
+static int SnNumber( const char *parent, const char *orig, char *comp,
+                     const char *base, const char *ext )
+{
+    char    key[SZ_MAX_NAME * 2 + 8];
+    SnNode *hit;
+    long    start = 1;
+    int     n;
+
+    if ( g_snNumOk )
+    {
+        SnNextKey( key, sizeof( key ), parent, base, ext );
+        hit = SnFind( g_snNext, key );
+        if ( hit ) start = atol( hit->val ) + 1;
+    }
+    if ( start >= SN_TAIL_LIMIT )
+    {
+        Tail83( comp, base, ext, SN_TAIL_LIMIT - 1 );
+        return 0;
+    }
+    for ( n = (int)start; n < SN_TAIL_LIMIT; n++ )
+    {
+        Tail83( comp, base, ext, n );
+        if ( SnNameFree( parent, comp, orig ) ) return n;
+    }
+    return 0;
+}
+
+/* After N of 'base' and 'ext' was handed out: start there next time.  A
+ * failed allocation leaves the old start, which is still a right one. */
+static void SnNextSet( const char *parent, const char *base, const char *ext,
+                       int n )
+{
+    char    key[SZ_MAX_NAME * 2 + 8];
+    char    num[12];
+    SnNode *hit;
+
+    sprintf( num, "%d", n );
+    SnNextKey( key, sizeof( key ), parent, base, ext );
+    hit = SnFind( g_snNext, key );
+    if ( !hit )
+    {
+        SnAdd( g_snNext, key, num );
+    }
+    else
+    {
+        char *text = (char *)malloc( strlen( num ) + 1 );
+
+        if ( text )
+        {
+            strcpy( text, num );
+            free( hit->val );
+            hit->val = text;
+        }
+    }
+}
+
 static void Resolve83( const char *parent, const char *orig, char *comp,
                        int isDir )
 {
     char    base[10], ext[4];
     char    key[SZ_MAX_NAME * 2 + 8];
+    char    numBase[10], numExt[4];     /* what comp was numbered from */
     SnNode *hit;
-    int     n;
+    int     n, numN = 0;
 
     SnKey( key, sizeof( key ), parent, orig );
     hit = SnFind( g_snMap, key );
@@ -2027,10 +2143,12 @@ static void Resolve83( const char *parent, const char *orig, char *comp,
         /* Count up until the name is either free or already ours.  "Already
          * ours" is what makes this safe to re-run for a component we have met
          * before but could not afford to memo. */
-        for ( n = 1; n < 1000000; n++ )
+        n = SnNumber( parent, orig, comp, base, ext );
+        if ( n > 0 )
         {
-            Tail83( comp, base, ext, n );
-            if ( SnNameFree( parent, comp, orig ) ) break;
+            lstrcpy( numBase, base );
+            lstrcpy( numExt, ext );
+            numN = n;
         }
 
         /* The auto-renamed name is now the SUGGESTION.  Ask, and if the user
@@ -2066,21 +2184,42 @@ static void Resolve83( const char *parent, const char *orig, char *comp,
                 GuardDevice( cand );
 
                 if ( SnNameFree( parent, cand, orig ) )
-                    lstrcpy( comp, cand );
-                else
-                    for ( n = 1; n < 1000000; n++ )
+                {
+                    if ( strcmp( cand, comp ) != 0 )
                     {
-                        Tail83( comp, ubase, uext, n );
-                        if ( SnNameFree( parent, comp, orig ) ) break;
+                        numN = 0;       /* not the numbered suggestion */
                     }
+                    lstrcpy( comp, cand );
+                }
+                else
+                {
+                    numN = 0;
+                    n = SnNumber( parent, orig, comp, ubase, uext );
+                    if ( n > 0 )
+                    {
+                        lstrcpy( numBase, ubase );
+                        lstrcpy( numExt, uext );
+                        numN = n;
+                    }
+                }
             }
         }
     }
 
     SnKey( key, sizeof( key ), parent, comp );
-    if ( !SnFind( g_snUsed, key ) ) SnAdd( g_snUsed, key, orig );
+    if ( !SnFind( g_snUsed, key ) && !SnAdd( g_snUsed, key, orig ) )
+    {
+        g_snNumOk = 0;
+    }
     SnKey( key, sizeof( key ), parent, orig );
-    SnAdd( g_snMap, key, comp );
+    if ( !SnAdd( g_snMap, key, comp ) )
+    {
+        g_snNumOk = 0;
+    }
+    if ( numN > 0 && g_snNumOk )
+    {
+        SnNextSet( parent, numBase, numExt, numN );
+    }
 }
 
 void ArcFsName( char *dst, int dstSize, const char *name, int isDir )
@@ -2194,6 +2333,129 @@ void ArcFsName( char *dst, int dstSize, const char *name, int isDir )
         else if ( dstSize > 1 ) dst[di++] = '_';
     }
     dst[di] = '\0';
+}
+
+/*---- Output paths, for every back end (see ARCDEFS.H) --------------------- */
+/* Little-endian writers (ARCDEFS.H). */
+void ArcPut16( uint8_t *p, uint32_t v )
+{
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)( v >> 8 );
+}
+
+void ArcPut32( uint8_t *p, uint32_t v )
+{
+    ArcPut16( p, v );
+    ArcPut16( p + 2, v >> 16 );
+}
+
+void ArcMakeDirs( const char *path, int includeLast )
+{
+    char  buf[SZ_MAX_NAME * 4];
+    char *scan;
+    char *cut;
+
+    lstrcpyn( buf, path, sizeof( buf ) );
+    if ( !includeLast )
+    {
+        cut = strrchr( buf, '\\' );
+        if ( !cut ) return;
+        *cut = '\0';
+    }
+    if ( buf[0] && strcmp( buf, g_dirDone ) == 0 ) return;
+    scan = buf;
+    if ( scan[0] && scan[1] == ':' ) scan += 2;     /* skip the drive */
+    if ( *scan == '\\' ) scan++;                    /* and the root   */
+    if ( !includeLast && !*scan ) return;           /* a file in the root */
+    for ( ; *scan; scan++ )
+    {
+        if ( *scan == '\\' )
+        {
+            *scan = '\0';
+            _mkdir( buf );
+            *scan = '\\';
+        }
+    }
+    _mkdir( buf );
+    lstrcpyn( g_dirDone, buf, sizeof( g_dirDone ) );
+}
+
+void ArcBuildOut( char *dst, int dstSize,
+                  const char *destDir, const char *name, int isDir )
+{
+    char        fsname[SZ_MAX_NAME];
+    const char *src = fsname;
+    int         len = 0;
+
+    ArcFsName( fsname, sizeof( fsname ), name, isDir );
+    /* Join with EXACTLY one separator.  The root of a drive is spelt "C:\"
+     * (or "C:/"), and pasting another backslash on made "C:\\FILE.TXT",
+     * which INT 21h will not open: extracting to the root of a drive failed
+     * while every subfolder worked. */
+    if ( destDir && destDir[0] )
+    {
+        while ( destDir[len] && len < dstSize - 2 )
+        {
+            dst[len] = destDir[len];
+            len++;
+        }
+        if ( len > 0 && dst[len - 1] != '\\' && dst[len - 1] != '/' )
+        {
+            dst[len++] = '\\';
+        }
+    }
+    while ( *src && len < dstSize - 1 ) dst[len++] = *src++;
+    dst[len] = '\0';
+}
+
+/* A name beside 'target' that no file has yet: the folder part of target,
+ * then the four letters of prefix and a number, ".TMP".  Beside it, so a
+ * rename stays on one drive.  0 when all 10,000 are taken: the last one
+ * tried is somebody's file, and it is not handed back to be written over. */
+int ArcTempBeside( const char *target, const char *prefix, char *dst, int size )
+{
+    const char *leaf = target;
+    const char *scan;
+    int         dirLen, i;
+
+    for ( scan = target; *scan; scan++ )
+    {
+        if ( *scan == '\\' || *scan == '/' || *scan == ':' ) leaf = scan + 1;
+    }
+    dirLen = (int)( leaf - target );
+    if ( dirLen > size - 13 ) dirLen = size - 13;
+    if ( dirLen < 0 ) return 0;
+    for ( i = 0; i < 10000; i++ )
+    {
+        FILE *probe;
+
+        memcpy( dst, target, (size_t)dirLen );
+        sprintf( dst + dirLen, "%.4s%04d.TMP", prefix, i );
+        probe = fopen( dst, "rb" );
+        if ( !probe ) return 1;
+        fclose( probe );
+    }
+    dst[0] = '\0';
+    return 0;
+}
+
+int ArcNameCmp( const char *a, const char *b, int len, int sepsSame )
+{
+    int i;
+
+    for ( i = 0; len < 0 || i < len; i++ )
+    {
+        int ca = (unsigned char)a[i];
+        int cb = (unsigned char)b[i];
+
+        if ( sepsSame && ca == '/' ) ca = '\\';
+        if ( sepsSame && cb == '/' ) cb = '\\';
+        if ( ca >= 'A' && ca <= 'Z' ) ca += 'a' - 'A';
+        if ( cb >= 'A' && cb <= 'Z' ) cb += 'a' - 'A';
+        if ( ca != cb ) return ca - cb;
+        if ( ca == 0 ) return 0;
+    }
+    return 0;
 }
 
 /*---- A UTF-8 name into the local code page (see ARCDEFS.H) --------------- */
@@ -2365,31 +2627,6 @@ int ArcDeleteCheck( ArcFile *a, const int *indices, int count )
     return rc;
 }
 
-/* A file name beside 'target' that is not in use, for the new archive and
- * then for the old one while the two change places.  Beside it, so that
- * both renames stay on one drive. */
-static void DelTempName( const char *target, char *dst, int size )
-{
-    const char *leaf = target;
-    const char *p;
-    int         dirLen, i;
-
-    for ( p = target; *p; p++ )
-        if ( *p == '\\' || *p == '/' || *p == ':' ) leaf = p + 1;
-    dirLen = (int)( leaf - target );
-    if ( dirLen > size - 13 ) dirLen = size - 13;
-
-    for ( i = 0; i < 10000; i++ )
-    {
-        FILE *t;
-        memcpy( dst, target, (size_t)dirLen );
-        sprintf( dst + dirLen, "XDEL%04d.TMP", i );
-        t = fopen( dst, "rb" );
-        if ( !t ) return;
-        fclose( t );
-    }
-}
-
 /* Scratch files for the writers (ARCDEFS.H).  g_delPath is the archive being
  * changed, set only while ArcDeleteItems runs. */
 #define DEL_SCRATCH_MAX 4
@@ -2408,7 +2645,11 @@ FILE *ArcDelScratch( void )
     for ( i = 0; i < DEL_SCRATCH_MAX; i++ )
     {
         if ( g_scratch[i].f ) continue;
-        DelTempName( g_delPath, g_scratch[i].name, sizeof( g_scratch[i].name ) );
+        if ( !ArcTempBeside( g_delPath, "XDEL", g_scratch[i].name,
+                             sizeof( g_scratch[i].name ) ) )
+        {
+            return NULL;
+        }
         g_scratch[i].f = fopen( g_scratch[i].name, "w+b" );
         return g_scratch[i].f;
     }
@@ -2439,22 +2680,6 @@ static void DelScratchAll( void )
     g_delPath = NULL;
 }
 
-/* Let go of the archive's files, so the one on disk can be replaced.  'a'
- * is left empty (FMT_NONE) until DelReopen fills it again. */
-static void DelDropParts( ArcFile *a )
-{
-    if ( a->fmt == FMT_7Z )        SzClose( a->sz );
-    else if ( a->fmt == FMT_RAR )  RarClose( a->rar );
-    else if ( a->fmt == FMT_RAR5 ) Rar5Close( a->rar5 );
-    else if ( a->fmt == FMT_DISK ) DiskClose( a->disk );
-    else if ( a->fmt == FMT_CAB )  CabClose( a->cab );
-    else if ( a->fmt == FMT_MSLZ ) MslzClose( a->mslz );
-    else if ( a->fmt == FMT_ZIP )  ZipClose( a->zip );
-    a->sz   = NULL;  a->zip = NULL;  a->rar  = NULL;  a->rar5 = NULL;
-    a->disk = NULL;  a->cab = NULL;  a->mslz = NULL;
-    a->fmt  = FMT_NONE;
-}
-
 /* Open a->path again into 'a' itself, so the front end's handle stays
  * good.  The path and password live in 'a' and come back unchanged. */
 static int DelReopen( ArcFile *a )
@@ -2462,7 +2687,7 @@ static int DelReopen( ArcFile *a )
     ArcFile *n;
     int      rc;
 
-    DelDropParts( a );
+    DropParts( a );
     rc = ArcOpenPw( a->path, a->pw[0] ? a->pw : NULL, &n );
     if ( rc != SZ_OK ) return rc;
     *a = *n;
@@ -2516,8 +2741,8 @@ int ArcDeleteItems( ArcFile *a, const int *indices, int count,
         return ( rc != SZ_OK ) ? rc : rr;
     }
 
-    DelTempName( a->path, temp, sizeof( temp ) );
-    f = fopen( temp, "w+b" );
+    f = ArcTempBeside( a->path, "XDEL", temp, sizeof( temp ) )
+        ? fopen( temp, "w+b" ) : NULL;
     if ( !f ) { free( del ); return SZ_ERR_WRITE; }
 
     g_delPath = a->path;
@@ -2543,9 +2768,9 @@ int ArcDeleteItems( ArcFile *a, const int *indices, int count,
     /* Change places: the old archive moves aside, the new one takes its
      * name, and only then does the old one go.  Whichever rename fails, the
      * archive the user had is still there under its own name. */
-    DelDropParts( a );
-    DelTempName( a->path, old, sizeof( old ) );
-    if ( rename( a->path, old ) != 0 )
+    DropParts( a );
+    if ( !ArcTempBeside( a->path, "XDEL", old, sizeof( old ) ) ||
+         rename( a->path, old ) != 0 )
     {
         remove( temp );
         DelReopen( a );

@@ -18,57 +18,46 @@
 #include "arcdefs.h"
 
 /*
- * Rar3Decode - decompress one RAR3 (unpack v3) stream, non-solid.
- * Rar2Decode - decompress one RAR2 (unpack v20) stream, non-solid.
- *   src/srcLen - the packed data
- *   dst/dstLen - output buffer, exactly dstLen bytes (the known unpacked size)
- * Returns SZ_OK, or SZ_ERR_UNSUPPORTED (v3 PPMd/filter, or v2 audio block),
- * SZ_ERR_DATA, SZ_ERR_MEMORY.
- */
-int Rar3Decode( const uint8_t *src, uint32_t srcLen, uint8_t *dst, uint32_t dstLen );
-int Rar2Decode( const uint8_t *src, uint32_t srcLen, uint8_t *dst, uint32_t dstLen );
-
-/*
  * Stateful RAR2 decoder with a bounded ring window, for SOLID archives (and
- * used by the non-solid wrapper too).  Output is delivered one byte at a time
- * to an emit callback so the caller can stream to disk; the internal ring
+ * used by the non-solid wrappers too).  Output is handed to a sink in spans
+ * taken straight from the window, so the caller can stream to disk; the ring
  * window (a few MB) supplies match look-back, so memory does not grow with the
  * archive size.  Tables / offset history / window position persist across
  * files, while each file provides a fresh bit stream (Rar2SetInput).
  *
- * emit returns SZ_OK to continue or an SZ_ERR_* code to abort the decode.
+ * The sink gets the output in order, in pieces of any length from 1 byte to
+ * the window's size, and returns SZ_OK to go on or an SZ_ERR_* code to stop
+ * the decode.  A decode hands on every byte it made before it returns.
  */
-typedef int (*Rar2Emit)( void *user, uint8_t b );
+typedef int (*RarSink)( void *user, const uint8_t *data, uint32_t len );
 
 typedef struct Rar2Ctx Rar2Ctx;
-Rar2Ctx *Rar2Create( void );
 Rar2Ctx *Rar2CreateSized( uint32_t winSize );
 void     Rar2Free( Rar2Ctx *c );
 void     Rar2SetInput( Rar2Ctx *c, const uint8_t *src, uint32_t srcLen );
-void     Rar2Align( Rar2Ctx *c );
 int      Rar2ReadTables( Rar2Ctx *c );
 
-/* Decode until the absolute output position reaches endPos, emitting each
- * output byte.  Also used to push stored (uncompressed) bytes into the window
- * via Rar2Feed. */
-int      Rar2Decode2( Rar2Ctx *c, Rar2Emit emit, void *user, uint32_t endPos );
-int      Rar2Feed( Rar2Ctx *c, Rar2Emit emit, void *user, const uint8_t *data, uint32_t len );
+/* Decode until the absolute output position reaches endPos, handing the
+ * output to the sink.  Rar2Feed pushes stored (uncompressed) bytes through
+ * the window to the sink the same way. */
+int      Rar2Decode2( Rar2Ctx *c, RarSink sink, void *user, uint32_t endPos );
+int      Rar2Feed( Rar2Ctx *c, RarSink sink, void *user, const uint8_t *data, uint32_t len );
 
 /*
  * Stateful RAR3 (unpack v3) decoder - same streaming/ring-window contract as
- * the RAR2 context above, and used both by the non-solid Rar3Decode wrapper
- * and by SOLID extraction.  Tables / LZ offset history / window position
- * persist across files; each file provides a fresh bit stream (Rar3SetInput).
- * PPMd blocks and the filter VM return SZ_ERR_UNSUPPORTED.  Reuses Rar2Emit.
+ * the RAR2 context above, and used both by the non-solid wrappers below and
+ * by SOLID extraction.  Tables / LZ offset history / window
+ * position persist across files; each file provides a fresh bit stream
+ * (Rar3SetInput).  PPMd blocks and the filter VM return SZ_ERR_UNSUPPORTED.
+ * Uses the same RarSink.
  */
 typedef struct Rar3Ctx Rar3Ctx;
-Rar3Ctx *Rar3Create( void );
 Rar3Ctx *Rar3CreateSized( uint32_t winSize );
 void     Rar3Free( Rar3Ctx *c );
 void     Rar3SetInput( Rar3Ctx *c, const uint8_t *src, uint32_t srcLen );
 int      Rar3ReadTables( Rar3Ctx *c );
-int      Rar3Decode2( Rar3Ctx *c, Rar2Emit emit, void *user, uint32_t endPos );
-int      Rar3Feed( Rar3Ctx *c, Rar2Emit emit, void *user, const uint8_t *data, uint32_t len );
+int      Rar3Decode2( Rar3Ctx *c, RarSink sink, void *user, uint32_t endPos );
+int      Rar3Feed( Rar3Ctx *c, RarSink sink, void *user, const uint8_t *data, uint32_t len );
 
 /* Solid chains only.  Call Rar3EndOfFile after decoding each member to
  * consume the end-of-block trailer that closes it, then Rar3NeedTables to
@@ -79,12 +68,11 @@ void     Rar3EndOfFile( Rar3Ctx *c );
 int      Rar3NeedTables( Rar3Ctx *c );
 
 /*---- THE WINDOW IS THE ARCHIVE'S, NOT THE FORMAT'S ------------------------ *
- * Rar2Create / Rar3Create / Rar2Decode / Rar3Decode allocate RAR's LARGEST
- * possible window - 4 MB - because that is all a caller with no header in
- * hand can safely assume.  Every one of them costs four megabytes to unpack a
- * file that was compressed with -md64, and that single allocation was the
- * only reason a RAR of any size failed to open on a small machine while a 7z
- * with a 64 KB dictionary opened fine.
+ * RAR's LARGEST possible window is 4 MB, and that is all a caller with no
+ * header in hand can safely assume.  Allocating it every time cost four
+ * megabytes to unpack a file that was compressed with -md64, and that single
+ * allocation was the only reason a RAR of any size failed to open on a small
+ * machine while a 7z with a 64 KB dictionary opened fine.
  *
  * A caller that HAS the file header knows better: RAR stores the dictionary
  * in bits 5-7 of the header flags as 64 KB << n (see RarWinSize in RARARC.C).
@@ -101,9 +89,21 @@ int      Rar3NeedTables( Rar3Ctx *c );
  * allocation rather than a second guess at it. */
 uint32_t RarWindowFor( uint32_t want );
 
-int      Rar2DecodeSized( const uint8_t *src, uint32_t srcLen, uint8_t *dst,
-                          uint32_t dstLen, uint32_t winSize );
-int      Rar3DecodeSized( const uint8_t *src, uint32_t srcLen, uint8_t *dst,
-                          uint32_t dstLen, uint32_t winSize );
+/* Decompress one whole RAR2 (v3 = 0: unpack v20) or RAR3 (v3 = 1: unpack v3)
+ * stream, non-solid - outLen bytes, the known unpacked size - with the window
+ * winSize asks for, handing the output to the sink as RarSink above
+ * describes.  Only the window is held, so outLen can be any size.  Returns
+ * SZ_OK, the sink's code if the sink stops the decode, or SZ_ERR_UNSUPPORTED
+ * (v3 PPMd/filter, or v2 audio block), SZ_ERR_DATA, SZ_ERR_MEMORY.  A v3
+ * stream that marks its own end early returns SZ_OK with fewer than outLen
+ * bytes handed on, so a caller counts the bytes. */
+int      RarDecodeTo( int v3, const uint8_t *src, uint32_t srcLen,
+                      uint32_t outLen, uint32_t winSize, RarSink sink,
+                      void *user );
+
+/* The same into dst, which holds dstLen bytes, for a caller that wants the
+ * whole output in memory (an archive comment). */
+int      RarDecodeSized( int v3, const uint8_t *src, uint32_t srcLen,
+                         uint8_t *dst, uint32_t dstLen, uint32_t winSize );
 
 #endif /* RAR3DEC_H */

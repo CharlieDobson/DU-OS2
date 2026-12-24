@@ -85,7 +85,6 @@ void        ArcCompFree( ArcCompJob *j );
 /* .7z means 7z; anything else means zip.  For a front end that offers both
  * and lets the name decide. */
 int  ArcCompFormatFromName( const char *archivePath );
-const char *ArcCompFormatName( int fmt );    /* "Zip" / "7z" */
 
 void ArcCompSetFormat( ArcCompJob *j, int fmt );
 
@@ -141,10 +140,6 @@ int  ArcCompAdd( ArcCompJob *j, const char *path );
  * can write in one archive). */
 int  ArcCompScan( ArcCompJob *j, const char *archivePath,
                   ArcCompProgress prog, void *user );
-
-/* Entries found by ArcCompScan, and their total size. */
-int      ArcCompCount( ArcCompJob *j );
-uint32_t ArcCompTotalKB( ArcCompJob *j );
 
 /* Write the archive (running ArcCompScan first if it has not been).
  * SZ_OK, SZ_ERR_CANCEL, SZ_ERR_WRITE (the archive could not be created or

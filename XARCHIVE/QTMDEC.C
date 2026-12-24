@@ -242,7 +242,10 @@ int QtmCreate( int windowBits, QtmDec **out )
     if ( !dec ) return SZ_ERR_MEMORY;
     dec->wsize  = 1UL << windowBits;
     dec->wmask  = dec->wsize - 1;
-    dec->window = (uint8_t *)calloc( 1, dec->wsize );
+    /* Not cleared: a match may reach back no further than what the folder
+     * has produced (QtmDecodeFrame), so no byte is read before it is
+     * written. */
+    dec->window = (uint8_t *)malloc( dec->wsize );
     if ( !dec->window )
     {
         free( dec );
@@ -339,14 +342,33 @@ int QtmDecodeFrame( QtmDec *dec, const uint8_t *in, uint32_t inLen,
 
         src = ( dec->wpos - offset ) & dec->wmask;
         dec->total += len;
-        while ( len-- )
+        if ( dec->wpos + len <= dec->wsize && src + len <= dec->wsize )
         {
-            uint8_t val = dec->window[src];
+            /* Neither end reaches the window's end: no masking.  Forward,
+             * as the overlap of a short offset needs. */
+            uint8_t       *to   = dec->window + dec->wpos;
+            const uint8_t *from = dec->window + src;
 
-            src = ( src + 1 ) & dec->wmask;
-            dec->window[dec->wpos] = val;
-            dec->wpos = ( dec->wpos + 1 ) & dec->wmask;
-            out[done++] = val;
+            dec->wpos = ( dec->wpos + len ) & dec->wmask;
+            while ( len-- )
+            {
+                uint8_t val = *from++;
+
+                *to++ = val;
+                out[done++] = val;
+            }
+        }
+        else
+        {
+            while ( len-- )
+            {
+                uint8_t val = dec->window[src];
+
+                src = ( src + 1 ) & dec->wmask;
+                dec->window[dec->wpos] = val;
+                dec->wpos = ( dec->wpos + 1 ) & dec->wmask;
+                out[done++] = val;
+            }
         }
     }
 

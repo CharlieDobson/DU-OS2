@@ -7,7 +7,7 @@
 
 #include "crc32.h"
 
-static uint32_t g_table[256];
+uint32_t        g_crc32Table[256];
 static int      g_inited = 0;
 
 static void BuildTable( void )
@@ -20,7 +20,7 @@ static void BuildTable( void )
         c = (uint32_t)n;
         for ( k = 0; k < 8; k++ )
             c = ( c & 1 ) ? ( 0xEDB88320UL ^ ( c >> 1 ) ) : ( c >> 1 );
-        g_table[n] = c;
+        g_crc32Table[n] = c;
     }
     g_inited = 1;
 }
@@ -40,7 +40,7 @@ uint32_t Crc32Update( uint32_t crc, const void *data, uint32_t len )
         BuildTable();
 
     while ( len-- )
-        crc = g_table[ (uint8_t)( crc ^ *p++ ) ] ^ ( crc >> 8 );
+        crc = g_crc32Table[ (uint8_t)( crc ^ *p++ ) ] ^ ( crc >> 8 );
 
     return crc;
 }

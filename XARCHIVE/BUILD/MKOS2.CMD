@@ -105,9 +105,12 @@ rem     is no longer consulted (2026-12-06): a password now goes through
 rem     COMPAT.C's table of the code page in use, as the names do.
 rem     CABARC/MSLZARC are the cabinet and COMPRESS.EXE (SZDD/KWAJ) backends,
 rem     MSZIPDEC/LZXDEC/QTMDEC the three cabinet decoders.  All shared.
+rem     INFLATE is the inflater MSZIPDEC and ZIPARC share, HUFFMSB the
+rem     Huffman decoder of LZX, RAR and KWAJ, RARCOMN what RAR and RAR5
+rem     share.
 rem     ARCCOMP/ZIPWRITE/SZWRITE/DEFLENC/LZMAENC are the archive WRITER
 rem     (File > Compress), shared with the Win32s and DOS builds too.
-for %%F in (PMMAIN OS2PLAT COMPAT ARCFILE ARCPREF SZARC ZIPARC RARARC RAR3DEC RAR5ARC DISKARC LZMADEC CRC32 ARCCRYP AES SHA VOLIO NUMFMT CABARC MSLZARC MSZIPDEC LZXDEC QTMDEC ARCCOMP ZIPWRITE SZWRITE DEFLENC LZMAENC) do (
+for %%F in (PMMAIN OS2PLAT COMPAT ARCFILE ARCPREF SZARC ZIPARC RARARC RAR3DEC RAR5ARC RARCOMN DISKARC LZMADEC CRC32 ARCCRYP AES SHA VOLIO NUMFMT CABARC MSLZARC MSZIPDEC INFLATE LZXDEC HUFFMSB QTMDEC ARCCOMP ZIPWRITE SZWRITE DEFLENC LZMAENC) do (
   wcc386 ..\%%F.C -bt=os2 -bm -otexan -zq -w4 -e25 -dAC_OEM_PASSWORDS -i=.. -i=..\RES -i=..\..\COMMON -i=%WATCOM%\H -i=%WATCOM%\H\OS2
   if errorlevel 1 goto failed
   if not exist %%F.obj goto failed
@@ -132,9 +135,9 @@ wlink sys os2v2_pm name XARCHIVE.EXE ^
   option quiet option map option stack=%STACK% ^
   option description 'XArchive - Dobson Utilities' ^
   file PMMAIN.obj,OS2PLAT.obj,COMPAT.obj,ARCFILE.obj,ARCPREF.obj,SZARC.obj,ZIPARC.obj, ^
-       RARARC.obj,RAR3DEC.obj,RAR5ARC.obj,DISKARC.obj,LZMADEC.obj,CRC32.obj, ^
+       RARARC.obj,RAR3DEC.obj,RAR5ARC.obj,RARCOMN.obj,DISKARC.obj,LZMADEC.obj,CRC32.obj, ^
        ARCCRYP.obj,AES.obj,SHA.obj,VOLIO.obj,NUMFMT.obj, ^
-       CABARC.obj,MSLZARC.obj,MSZIPDEC.obj,LZXDEC.obj,QTMDEC.obj, ^
+       CABARC.obj,MSLZARC.obj,MSZIPDEC.obj,INFLATE.obj,LZXDEC.obj,HUFFMSB.obj,QTMDEC.obj, ^
        ARCCOMP.obj,ZIPWRITE.obj,SZWRITE.obj,DEFLENC.obj,LZMAENC.obj, ^
        PMWORKER.obj
 if errorlevel 1 goto failed

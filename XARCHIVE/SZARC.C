@@ -7,7 +7,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <direct.h>      /* _mkdir */
 
 #include "szarc.h"
 #include "lzmadec.h"
@@ -15,36 +14,13 @@
 #include "arccryp.h"    /* AES-256-CBC + the 7z key derivation */
 #include "platform.h"   /* SetFileMTime */
 #include "volio.h"      /* .7z.001/.002/... joined into one stream */
-#include "arccompi.h"   /* HBuf, BcjEnc, SzwDictFor: deleting writes a header */
+#include "arccompi.h"   /* k7z ids, HBuf, SzwOut, SzwFinish: deleting writes */
 #include "lzmaenc.h"    /* and can compress a folder again */
 #include "aes.h"
 #include "sha.h"
 #include <time.h>
 
-/*---- 7z property IDs ----------------------------------------------------- */
-#define k7zEnd                  0x00
-#define k7zHeader               0x01
-#define k7zArchiveProperties    0x02
-#define k7zAdditionalStreams    0x03
-#define k7zMainStreamsInfo      0x04
-#define k7zFilesInfo            0x05
-#define k7zPackInfo             0x06
-#define k7zUnpackInfo           0x07
-#define k7zSubStreamsInfo       0x08
-#define k7zSize                 0x09
-#define k7zCRC                  0x0A
-#define k7zFolder               0x0B
-#define k7zCodersUnpackSize     0x0C
-#define k7zNumUnpackStream      0x0D
-#define k7zEmptyStream          0x0E
-#define k7zEmptyFile            0x0F
-#define k7zAnti                 0x10
-#define k7zName                 0x11
-#define k7zCTime                0x12
-#define k7zATime                0x13
-#define k7zMTime                0x14
-#define k7zWinAttributes        0x15
-#define k7zEncodedHeader        0x17
+/* 7z's property ids (k7z*) are in ARCCOMPI.H, shared with the writer. */
 
 /* "Main" coders (read the packed stream) */
 #define SZ_M_COPY   0
@@ -142,6 +118,7 @@ typedef struct {
     uint32_t numInStreams;
     uint32_t numPackStreams;/* packed streams this folder consumes           */
     uint32_t firstPackStream;/* index of the first, into a->packSizes[]      */
+    uint32_t numUnpack;     /* substreams (files) in this folder             */
     int      firstEntry;    /* first entry stored in this folder, -1 none    */
     /* packed stream n (folder-relative) feeds folder in-stream packToIn[n] */
     uint32_t packToIn[SZ_MAX_FOLDER_STRMS];
@@ -170,14 +147,18 @@ struct SzArchive {
     VolFile    *fp;
     uint32_t baseOffset;                    /* body start (past start hdr)  */
 
-    uint32_t packPos;
-    uint32_t numPackStreams;
-    uint32_t packSizes[SZ_MAX_PACKSTREAMS];
-    uint32_t packOffset[SZ_MAX_PACKSTREAMS];/* base-relative cumulative     */
+    /* The pack and folder tables are sized to the counts the header gives
+     * (SZ_MAX_PACKSTREAMS and SZ_MAX_FOLDERS are only the refusal limits):
+     * at their limits they came to 216 KB for every archive opened, which
+     * nearly always has one to four folders.  packOffset points into the
+     * block packSizes owns. */
+    uint32_t  packPos;
+    uint32_t  numPackStreams;
+    uint32_t *packSizes;
+    uint32_t *packOffset;                   /* base-relative cumulative     */
 
-    uint32_t numFolders;
-    SzFolder folders[SZ_MAX_FOLDERS];
-    uint32_t numUnpack[SZ_MAX_FOLDERS];     /* substreams per folder        */
+    uint32_t  numFolders;
+    SzFolder *folders;
 
     /* The entry table is sized to the archive's actual file count once the
      * header declares it (SZ_MAX_FILES is only the refusal limit).  A fixed
@@ -208,6 +189,17 @@ struct SzArchive {
  * declaration in C89 and quietly assume the wrong prototype; saying it out
  * loud is what keeps the two builds agreeing. */
 static int SzFolderKey( SzArchive *a, const SzFolder *fo, AesCbcState *cbc );
+
+/* Everything an archive record owns but its file: SzClose, and the record
+ * an encoded header is read through. */
+static void SzFreeTables( SzArchive *a )
+{
+    free( a->packSizes );               /* packOffset is in the same block */
+    free( a->folders );
+    free( a->entries );
+    free( a->nameBlob );
+    free( a->nameOff );
+}
 
 /* The same for the BCJ2 helper the memory estimate (SzFolderMemCost) asks,
  * defined with the streaming reader that it serves. */
@@ -378,6 +370,20 @@ static void RdBitsOptional( CRdr *r, uint8_t *bits, uint32_t numItems )
 }
 
 /*---- PackInfo ------------------------------------------------------------ */
+
+/* Size the pack tables to the count just read, one element at least: the
+ * header's folder is read at stream 0 whatever the count (DecodeFolder). */
+static int SzPackTables( SzArchive *a )
+{
+    uint32_t n = a->numPackStreams ? a->numPackStreams : 1;
+
+    free( a->packSizes );
+    a->packSizes  = (uint32_t *)calloc( 2 * n, sizeof( uint32_t ) );
+    a->packOffset = a->packSizes ? a->packSizes + n : NULL;
+    if ( !a->packSizes ) { a->numPackStreams = 0; return SZ_ERR_MEMORY; }
+    return SZ_OK;
+}
+
 static int ReadPackInfo( ParseState *ps )
 {
     CRdr      *r = &ps->rd;
@@ -385,11 +391,14 @@ static int ReadPackInfo( ParseState *ps )
     uint8_t    id;
     uint32_t   off;
     unsigned   i;
+    int        rc;
 
     a->packPos        = RdNum( r );
     a->numPackStreams = RdNum( r );
     if ( a->numPackStreams > SZ_MAX_PACKSTREAMS )
         return SZ_ERR_TOOBIG;
+    rc = SzPackTables( a );
+    if ( rc ) return rc;
 
     id = RdByte( r );
     if ( id == k7zSize )
@@ -905,6 +914,9 @@ static int ReadUnpackInfo( ParseState *ps )
     a->numFolders = RdNum( r );
     if ( a->numFolders > SZ_MAX_FOLDERS )
         return SZ_ERR_TOOBIG;
+    free( a->folders );
+    a->folders = (SzFolder *)calloc( a->numFolders ? a->numFolders : 1, sizeof( SzFolder ) );
+    if ( !a->folders ) { a->numFolders = 0; return SZ_ERR_MEMORY; }
 
     external = RdByte( r );
     if ( external != 0 )
@@ -992,7 +1004,7 @@ static int ReadSubStreamsInfo( ParseState *ps )
     int        rc;
 
     for ( f = 0; f < a->numFolders; f++ )
-        a->numUnpack[f] = 1;
+        a->folders[f].numUnpack = 1;
 
     id = RdByte( r );
     if ( id == k7zNumUnpackStream )
@@ -1004,9 +1016,9 @@ static int ReadSubStreamsInfo( ParseState *ps )
          * counts of at most ARC_MAX_ENTRIES each cannot wrap. */
         for ( f = 0; f < a->numFolders; f++ )
         {
-            a->numUnpack[f] = RdNum( r );
+            a->folders[f].numUnpack = RdNum( r );
             if ( r->err ) return SZ_ERR_TOOBIG;
-            rc = ArcCheckEntryCount( a->numUnpack[f] );
+            rc = ArcCheckEntryCount( a->folders[f].numUnpack );
             if ( rc != SZ_OK ) return rc;
         }
         id = RdByte( r );
@@ -1014,7 +1026,7 @@ static int ReadSubStreamsInfo( ParseState *ps )
 
     totalSubs = 0;
     for ( f = 0; f < a->numFolders; f++ )
-        totalSubs += a->numUnpack[f];
+        totalSubs += a->folders[f].numUnpack;
     rc = ArcCheckEntryCount( totalSubs );
     if ( rc != SZ_OK ) return rc;
 
@@ -1027,7 +1039,7 @@ static int ReadSubStreamsInfo( ParseState *ps )
     {
         for ( f = 0; f < a->numFolders; f++ )
         {
-            uint32_t n   = a->numUnpack[f];
+            uint32_t n   = a->folders[f].numUnpack;
             uint32_t sum = 0, off = 0;
             if ( n == 0 ) continue;
             for ( s = 0; s + 1 < n; s++ )
@@ -1053,7 +1065,7 @@ static int ReadSubStreamsInfo( ParseState *ps )
     {
         for ( f = 0; f < a->numFolders; f++ )
         {
-            if ( a->numUnpack[f] != 1 )
+            if ( a->folders[f].numUnpack != 1 )
                 return SZ_ERR_FORMAT;
             ps->subs[ps->numSubs].folder         = f;
             ps->subs[ps->numSubs].offsetInFolder = 0;
@@ -1068,7 +1080,7 @@ static int ReadSubStreamsInfo( ParseState *ps )
         uint32_t numDigests = 0;
         for ( f = 0; f < a->numFolders; f++ )
         {
-            uint32_t n = a->numUnpack[f];
+            uint32_t n = a->folders[f].numUnpack;
             if ( n != 1 || !a->folders[f].hasCrc )
                 numDigests += n;
         }
@@ -1085,7 +1097,7 @@ static int ReadSubStreamsInfo( ParseState *ps )
 
             for ( f = 0; f < a->numFolders; f++ )
             {
-                uint32_t n = a->numUnpack[f];
+                uint32_t n = a->folders[f].numUnpack;
                 if ( n == 1 && a->folders[f].hasCrc )
                 {
                     ps->subs[si].hasCrc = 1;
@@ -1109,7 +1121,7 @@ static int ReadSubStreamsInfo( ParseState *ps )
             uint32_t si = 0;
             for ( f = 0; f < a->numFolders; f++ )
             {
-                uint32_t n = a->numUnpack[f];
+                uint32_t n = a->folders[f].numUnpack;
                 if ( n == 1 && a->folders[f].hasCrc )
                 {
                     ps->subs[si].hasCrc = 1;
@@ -1136,7 +1148,7 @@ static int DefaultSubStreams( ParseState *ps )
     ps->numSubs = 0;
     for ( f = 0; f < a->numFolders; f++ )
     {
-        a->numUnpack[f] = 1;
+        a->folders[f].numUnpack = 1;
         ps->subs[ps->numSubs].folder         = f;
         ps->subs[ps->numSubs].offsetInFolder = 0;
         ps->subs[ps->numSubs].size           = a->folders[f].unpackSize;
@@ -1420,126 +1432,19 @@ static int ReadHeader( ParseState *ps )
  * LZMA: it rewrites the 32-bit operand of E8/E9 (CALL/JMP rel32) instructions
  * from the filter's absolute form back to the original PE-relative form.  This
  * is the standard whole-buffer single pass (start IP = 0); the transform is
- * size-preserving, so it runs in place.
+ * size-preserving, so it runs in place.  The conversion is SZWRITE.C's
+ * BcjX86Convert, run decoding: its state lets the same pass run over a whole
+ * buffer at once or over a stream in pieces.
  *-------------------------------------------------------------------------- */
-#define Test86MSByte( b )  ( ( ( (b) + 1 ) & 0xFE ) == 0 )   /* 0x00 or 0xFF */
-
-/* Filter state.  'base' is the absolute stream offset of data[0] on the next
- * call and 'mask' the E8/E9 history, so the same pass can be run over a whole
- * buffer in one go or over a stream in pieces. */
-typedef struct {
-    uint32_t base;
-    uint32_t mask;
-} SzBcj;
-
-static void BcjInit( SzBcj *b )
-{
-    b->base = 0;
-    b->mask = 0;
-}
-
-/*
- * Convert 'size' bytes in place and return how many are FINISHED.  The last
- * bytes of the buffer are left unconverted whenever an E8/E9 there could still
- * own a rel32 operand that continues past the end - the caller keeps that tail
- * and passes it again at the head of the next call.  Called once with the
- * whole buffer, this is exactly the original single-pass filter.
- */
-static uint32_t BcjX86Chunk( SzBcj *b, uint8_t *data, uint32_t size )
-{
-    uint32_t pos  = 0;
-    uint32_t mask = b->mask;
-    uint32_t lim;
-    const uint32_t ip = 5;        /* start IP (0) + 5, per the SDK */
-
-    if ( size < 5 )
-        return 0;                 /* not enough to decide anything yet */
-    lim = size - 4;
-
-    for ( ;; )
-    {
-        unsigned p;
-
-        for ( p = pos; p < lim; p++ )
-            if ( ( data[p] & 0xFE ) == 0xE8 )
-                break;
-
-        {
-            uint32_t d = p - pos;
-            pos = p;
-            /* Ran off the end of what can be decided.  The history has to be
-             * aged by the bytes just skipped, exactly as it would have been
-             * had the scan gone on into the next call: the caller hands those
-             * last bytes back at the head of the next buffer, and the scan
-             * there measures its distance from THEM, not from the last E8/E9
-             * seen here.  Leaving the mask as it was decoded wrongly whenever
-             * an E8/E9 sat in the carried tail - rare at 32 KB a call, but
-             * measured: 3 to 36 wrong bytes per DLL at 517- and 4099-byte
-             * calls (2026-10-06, TOOLS\BCJTEST.C). */
-            if ( p >= lim )
-            {
-                mask = ( d > 2 ) ? 0 : mask >> (unsigned)d;
-                break;
-            }
-            if ( d > 2 )
-                mask = 0;
-            else
-            {
-                mask >>= (unsigned)d;
-                if ( mask != 0 &&
-                     ( mask > 4 || mask == 3 ||
-                       Test86MSByte( data[pos + ( mask >> 1 ) + 1] ) ) )
-                {
-                    mask = ( mask >> 1 ) | 4;
-                    pos++;
-                    continue;
-                }
-            }
-        }
-
-        if ( Test86MSByte( data[pos + 4] ) )
-        {
-            uint32_t v   = ( (uint32_t)data[pos + 4] << 24 ) |
-                         ( (uint32_t)data[pos + 3] << 16 ) |
-                         ( (uint32_t)data[pos + 2] << 8  ) |
-                         ( (uint32_t)data[pos + 1] );
-            uint32_t cur = ip + b->base + pos;
-
-            v -= cur;
-            if ( mask != 0 )
-            {
-                unsigned sh = ( mask & 6 ) << 2;
-                if ( Test86MSByte( (uint8_t)( v >> sh ) ) )
-                {
-                    v ^= ( ( (uint32_t)0x100 << sh ) - 1 );
-                    v -= cur;
-                }
-                mask = 0;
-            }
-            data[pos + 1] = (uint8_t)v;
-            data[pos + 2] = (uint8_t)( v >> 8 );
-            data[pos + 3] = (uint8_t)( v >> 16 );
-            data[pos + 4] = (uint8_t)( 0 - ( ( v >> 24 ) & 1 ) );
-            pos += 5;
-        }
-        else
-        {
-            mask = ( mask >> 1 ) | 4;
-            pos++;
-        }
-    }
-
-    b->mask  = mask;
-    b->base += pos;
-    return pos;
-}
 
 /* Whole-buffer form, for the (small, already in memory) encoded header. */
 static void BcjX86Decode( uint8_t *data, uint32_t size )
 {
-    SzBcj b;
-    BcjInit( &b );
-    BcjX86Chunk( &b, data, size );      /* the <5-byte tail never converts */
+    BcjX86 b;
+
+    b.base = 0;
+    b.mask = 0;
+    BcjX86Convert( &b, data, size, 0 ); /* the <5-byte tail never converts */
 }
 
 /*---- The Delta filter, undone ---------------------------------------------
@@ -1715,8 +1620,8 @@ uint32_t SzMemNeeded( SzArchive *a )
 static int DecodeFolder( SzArchive *a, uint32_t fIdx, uint8_t **outBufOut )
 {
     SzFolder *fo       = &a->folders[fIdx];
-    uint32_t  packOff  = a->baseOffset + a->packOffset[fIdx];
-    uint32_t  packSize = a->packSizes[fIdx];
+    uint32_t  packOff  = a->baseOffset + ( a->packOffset ? a->packOffset[fIdx] : 0 );
+    uint32_t  packSize = a->packSizes ? a->packSizes[fIdx] : 0;
     uint8_t  *packBuf  = NULL;
     uint8_t  *outBuf   = NULL;
     int       rc       = SZ_OK;
@@ -2057,7 +1962,7 @@ int SzOpenPw( const char *path, const char *pw, SzArchive **out )
 
         if ( hdr2 ) free( hdr2 );
         PsFree( tps );
-        if ( tmp->entries ) free( tmp->entries );   /* tmp->fp is 'a's, keep it */
+        SzFreeTables( tmp );                         /* tmp->fp is 'a's, keep it */
         free( tmp );
     }
     else
@@ -2198,81 +2103,10 @@ void SzClose( SzArchive *a )
 {
     if ( a )
     {
-        if ( a->fp )       VolClose( a->fp );
-        if ( a->entries )  free( a->entries );
-        if ( a->nameBlob ) free( a->nameBlob );
-        if ( a->nameOff )  free( a->nameOff );
+        if ( a->fp ) VolClose( a->fp );
+        SzFreeTables( a );
         free( a );
     }
-}
-
-/*---- Path helpers -------------------------------------------------------- */
-
-/* Create directory 'path' and every parent component (back-slash separated). */
-static void MakeTree( const char *path )
-{
-    char  buf[SZ_MAX_NAME * 2];
-    char *p;
-
-    lstrcpyn( buf, path, sizeof( buf ) );
-
-    p = buf;
-    if ( p[0] && p[1] == ':' ) p += 2;     /* skip drive spec   */
-    if ( *p == '\\' ) p++;                 /* skip leading root */
-
-    for ( ; *p; p++ )
-    {
-        if ( *p == '\\' )
-        {
-            *p = '\0';
-            _mkdir( buf );
-            *p = '\\';
-        }
-    }
-    _mkdir( buf );
-}
-
-/* Create the parent directory tree of a file path. */
-static void MakeParentTree( const char *filePath )
-{
-    char  buf[SZ_MAX_NAME * 2];
-    char *bs;
-
-    lstrcpyn( buf, filePath, sizeof( buf ) );
-    bs = strrchr( buf, '\\' );
-    if ( bs )
-    {
-        *bs = '\0';
-        if ( buf[0] )
-            MakeTree( buf );
-    }
-}
-
-/* Build destDir\name with the name made filesystem-safe - ArcFsName also
- * normalises '/' to '\' (invalid characters, device names, 8.3 truncation
- * on DOS/Win32s; see ARCFILE.C). */
-static void BuildPath( char *dst, int dstSize,
-                       const char *destDir, const char *name, int isDir )
-{
-    char        rel[SZ_MAX_NAME];
-    const char *s;
-    int         n = 0;
-
-    ArcFsName( rel, sizeof( rel ), name, isDir );
-
-    /* Join with EXACTLY one separator.  A destination that already ends in
-     * one is the whole reason this is not a wsprintf( "%s\\%s" ): the root of
-     * a drive is spelt "C:\", and pasting another backslash on made
-     * "C:\\FILE.TXT", which INT 21h will not open - so extracting to the root
-     * of any drive failed while every subfolder worked.  '/' counts as a
-     * separator too: a destination typed as "C:/" is the same folder. */
-    if ( destDir && destDir[0] )
-    {
-        while ( destDir[n] && n < dstSize - 2 ) { dst[n] = destDir[n]; n++; }
-        if ( n > 0 && dst[n-1] != '\\' && dst[n-1] != '/' ) dst[n++] = '\\';
-    }
-    for ( s = rel; *s && n < dstSize - 1; s++ ) dst[n++] = *s;
-    dst[n] = '\0';
 }
 
 /*---- Extraction ---------------------------------------------------------- */
@@ -2302,14 +2136,14 @@ static int WriteEmptyEntry( const SzEntry *e, const char *destDir )
     FILE *fout;
     if ( !destDir ) return SZ_OK;              /* test only */
     /* An empty file, never a directory. */
-    BuildPath( outPath, sizeof( outPath ), destDir, e->name, 0 );
+    ArcBuildOut( outPath, sizeof( outPath ), destDir, e->name, 0 );
     /* Nothing to create, or skipped/cancelled at the 8.3 prompt - see
      * ArcNameVerdict in ARCDEFS.H. */
     if ( ArcNameVerdict() == ARC_NAME_ABORT ) return SZ_ERR_CANCEL;
     if ( ArcNameVerdict() == ARC_NAME_SKIP )  return SZ_OK;
     if ( !ArcWantWrite( outPath ) )
         return SZ_OK;                  /* exists and the user chose to keep it */
-    MakeParentTree( outPath );
+    ArcMakeDirs( outPath, 0 );
     fout = fopen( outPath, "wb" );
     if ( !fout ) return SZ_ERR_WRITE;
     fclose( fout );
@@ -2324,9 +2158,9 @@ static void WriteDirEntry( const SzEntry *e, const char *destDir )
     char outPath[SZ_MAX_NAME * 4];
     if ( !destDir ) return;                    /* test only */
     if ( ArcFlattenPaths() ) return;           /* extracting without paths */
-    BuildPath( outPath, sizeof( outPath ), destDir, e->name, 1 );
+    ArcBuildOut( outPath, sizeof( outPath ), destDir, e->name, 1 );
     if ( ArcNameVerdict() != ARC_NAME_OK ) return;   /* "." makes no folder */
-    MakeTree( outPath );
+    ArcMakeDirs( outPath, 1 );
     ApplySzAttr( outPath, e, 1 );
 }
 
@@ -2503,7 +2337,7 @@ static int SzFolderKey( SzArchive *a, const SzFolder *fo, AesCbcState *cbc )
 /*---- BCJ x86 stage: filters the decoder's output on its way to the sink --- */
 
 typedef struct {
-    SzBcj    st;
+    BcjX86   st;
     uint8_t *buf;            /* carry-over bytes + the run being converted */
     uint32_t nCarry;
     LzmaEmit next;           /* downstream sink */
@@ -2525,7 +2359,7 @@ static int SzBcjEmit( void *user, const uint8_t *data, uint32_t len )
         data += take;
         len  -= take;
 
-        done = BcjX86Chunk( &s->st, s->buf, have );
+        done = BcjX86Convert( &s->st, s->buf, have, 0 );
         if ( done && !s->next( s->nextUser, s->buf, done ) )
             return 0;
 
@@ -2603,15 +2437,9 @@ static int SzDeltaEmit( void *user, const uint8_t *data, uint32_t len )
 #define SZ_IS_J( b0, b1 ) ( ( ( (b1) & 0xFE ) == 0xE8 ) || \
                             ( (b0) == 0x0F && ( (b1) & 0xF0 ) == 0x80 ) )
 
-#define SZ_RC_TOP_VALUE   ( 1UL << 24 )
-#define SZ_RC_MODEL_TOTAL ( 1 << 11 )
-#define SZ_RC_MOVE_BITS   5
-
 typedef struct {
-    /* range-coded control stream, held whole */
-    const uint8_t *rc;
-    uint32_t       rcLen, rcPos;
-    uint32_t       range, code;
+    /* range-coded control stream, held whole (LZMADEC.C's decoder) */
+    LzmaBitDec     bits;
     uint16_t       probs[256 + 2];
 
     /* branch target streams, held whole */
@@ -2634,58 +2462,13 @@ static void Bcj2Init( SzBcj2Stage *s )
 {
     int i;
     for ( i = 0; i < 256 + 2; i++ )
-        s->probs[i] = SZ_RC_MODEL_TOTAL >> 1;
-    s->rcPos    = 0;
+        s->probs[i] = 1024;
     s->callPos  = 0;
     s->jumpPos  = 0;
     s->outPos   = 0;
     s->prevByte = 0;
     s->oN       = 0;
     s->err      = SZ_OK;
-    s->range    = 0xFFFFFFFFUL;
-    s->code     = 0;
-}
-
-/* Prime the range decoder: five bytes, the first of which is discarded. */
-static int Bcj2RcStart( SzBcj2Stage *s )
-{
-    int i;
-    if ( s->rcLen < 5 ) { s->err = SZ_ERR_DATA; return 0; }
-    s->rcPos = 1;                              /* byte 0 is always zero */
-    s->code  = 0;
-    for ( i = 0; i < 4; i++ )
-        s->code = ( s->code << 8 ) | (uint32_t)s->rc[s->rcPos++];
-    s->range = 0xFFFFFFFFUL;
-    return 1;
-}
-
-/* One adaptive bit.  Returns 0/1, or -1 when the rc stream runs out. */
-static int Bcj2Bit( SzBcj2Stage *s, unsigned idx )
-{
-    uint16_t *p = &s->probs[idx];
-    uint32_t  bound = ( s->range >> 11 ) * (uint32_t)*p;
-    int       sym;
-
-    if ( s->code < bound )
-    {
-        s->range = bound;
-        *p = (uint16_t)( *p + ( ( SZ_RC_MODEL_TOTAL - *p ) >> SZ_RC_MOVE_BITS ) );
-        sym = 0;
-    }
-    else
-    {
-        s->range -= bound;
-        s->code  -= bound;
-        *p = (uint16_t)( *p - ( *p >> SZ_RC_MOVE_BITS ) );
-        sym = 1;
-    }
-    while ( s->range < SZ_RC_TOP_VALUE )
-    {
-        if ( s->rcPos >= s->rcLen ) { s->err = SZ_ERR_DATA; return -1; }
-        s->code   = ( s->code << 8 ) | (uint32_t)s->rc[s->rcPos++];
-        s->range <<= 8;
-    }
-    return sym;
 }
 
 static int Bcj2Put( SzBcj2Stage *s, uint8_t b )
@@ -2717,8 +2500,8 @@ static int SzBcj2Emit( void *user, const uint8_t *data, uint32_t len )
         {
             unsigned idx = ( b == 0xE8 ) ? 2 + (unsigned)s->prevByte
                          : ( b == 0xE9 ) ? 1 : 0;
-            int bit = Bcj2Bit( s, idx );
-            if ( bit < 0 ) return 0;
+            int bit = LzmaBitGet( &s->bits, &s->probs[idx] );
+            if ( bit < 0 ) { s->err = SZ_ERR_DATA; return 0; }
 
             if ( bit )
             {
@@ -2889,9 +2672,11 @@ typedef struct {
     uint32_t    curEnd;       /* folder offset where it ends              */
     FILE       *out;          /* NULL when testing or when not wanted     */
     uint32_t    crc;          /* running CRC of the current entry         */
+    int         curCrc;       /* SzSinkClose checks that CRC: keep it     */
     char        curPath[SZ_MAX_NAME * 4];
 
     uint32_t    folderCrc;    /* running CRC of the whole folder output   */
+    int         wantFolderCrc; /* the folder has a CRC: keep folderCrc  */
     SzProgress  prog;
     void       *user;
     int         rc;           /* first error, reported by the caller      */
@@ -2922,6 +2707,7 @@ static int SzSinkOpen( SzSink *s )
     s->out     = NULL;
     s->curSkip = 0;
     s->curSpill = 0;
+    s->curCrc  = 0;
     s->next++;
 
     if ( !SzSinkWanted( s, idx ) )
@@ -2939,7 +2725,7 @@ static int SzSinkOpen( SzSink *s )
     {
         /* A folder's entries reach the sink as files; the directory entries
          * go through WriteDirEntry. */
-        BuildPath( s->curPath, sizeof( s->curPath ), s->destDir, e->name, 0 );
+        ArcBuildOut( s->curPath, sizeof( s->curPath ), s->destDir, e->name, 0 );
         /* A cancelled 8.3 prompt ends the run.  This is the one place where
          * that has to be checked BEFORE the overwrite question, because a
          * solid folder cannot be re-entered: if we decoded past the rest of it
@@ -2957,10 +2743,11 @@ static int SzSinkOpen( SzSink *s )
             s->curSkip = 1;
             return 1;
         }
-        MakeParentTree( s->curPath );
+        ArcMakeDirs( s->curPath, 0 );
         s->out = fopen( s->curPath, "wb" );
         if ( !s->out ) { s->rc = SZ_ERR_WRITE; return 0; }
     }
+    s->curCrc = e->hasCrc;     /* what SzSinkClose will check */
     return 1;
 }
 
@@ -2972,8 +2759,16 @@ static int SzSinkClose( SzSink *s )
 
     if ( s->out )
     {
-        fclose( s->out );
+        int closed = ( fclose( s->out ) == 0 );
+
         s->out = NULL;
+        if ( !closed )
+        {
+            remove( s->curPath );
+            s->rc  = SZ_ERR_WRITE;
+            s->cur = -1;
+            return 0;
+        }
     }
 
     if ( check && e->hasCrc && Crc32Done( s->crc ) != e->crc )
@@ -3000,7 +2795,10 @@ static int SzSinkEmit( void *user, const uint8_t *data, uint32_t len )
 {
     SzSink *s = (SzSink *)user;
 
-    s->folderCrc = Crc32Update( s->folderCrc, data, len );
+    if ( s->wantFolderCrc )
+    {
+        s->folderCrc = Crc32Update( s->folderCrc, data, len );
+    }
     if ( s->tick && !s->tick( s->tickUser, len ) )
     {
         s->rc = SZ_ERR_CANCEL;
@@ -3040,7 +2838,10 @@ static int SzSinkEmit( void *user, const uint8_t *data, uint32_t len )
         take = s->curEnd - s->pos;
         if ( take > len ) take = len;
 
-        s->crc = Crc32Update( s->crc, data, take );
+        if ( s->curCrc )
+        {
+            s->crc = Crc32Update( s->crc, data, take );
+        }
         if ( s->out && fwrite( data, 1, take, s->out ) != take )
         {
             s->rc = SZ_ERR_WRITE;
@@ -3138,7 +2939,9 @@ static int SzStreamFolderEx( SzArchive *a, uint32_t fIdx, const char *destDir,
     sink.curEnd    = 0;
     sink.out       = NULL;
     sink.crc       = 0;
+    sink.curCrc    = 0;
     sink.folderCrc = Crc32Init();
+    sink.wantFolderCrc = fo->hasCrc;
     sink.prog      = prog;
     sink.user      = user;
     sink.rc        = SZ_OK;
@@ -3175,14 +2978,13 @@ static int SzStreamFolderEx( SzArchive *a, uint32_t fIdx, const char *destDir,
             return rc;
         }
 
-        bcj2.rc       = rcBuf;   bcj2.rcLen   = rcLen;
         bcj2.call     = callBuf; bcj2.callLen = callLen;
         bcj2.jump     = jumpBuf; bcj2.jumpLen = jumpLen;
         bcj2.outSize  = fo->unpackSize;
         bcj2.next     = SzSinkEmit;
         bcj2.nextUser = &sink;
         Bcj2Init( &bcj2 );
-        if ( !Bcj2RcStart( &bcj2 ) )
+        if ( !LzmaBitStart( &bcj2.bits, rcBuf, rcLen ) )
         {
             free( callBuf ); free( jumpBuf ); free( rcBuf );
             free( bcj2.obuf ); free( order );
@@ -3202,7 +3004,8 @@ static int SzStreamFolderEx( SzArchive *a, uint32_t fIdx, const char *destDir,
         }
         bcj.buf = (uint8_t *)malloc( SZ_BCJ_BUF );
         if ( !bcj.buf ) { free( order ); return SZ_ERR_MEMORY; }
-        BcjInit( &bcj.st );
+        bcj.st.base = 0;
+        bcj.st.mask = 0;
         bcj.nCarry   = 0;
         bcj.next     = SzSinkEmit;
         bcj.nextUser = &sink;
@@ -3318,7 +3121,7 @@ static int SzStreamFolderEx( SzArchive *a, uint32_t fIdx, const char *destDir,
             rc = sink.rc ? sink.rc : SZ_ERR_CANCEL;
         /* A short call/jump/rc stream shows up as a stage error, not as a
          * decoder error - the main stream was fine. */
-        if ( rc == SZ_OK && bcj2.err != SZ_OK )
+        if ( bcj2.err != SZ_OK && ( rc == SZ_OK || rc == SZ_ERR_CANCEL ) )
             rc = bcj2.err;
     }
 
@@ -3561,7 +3364,6 @@ const char *SzErrorText( int code )
 
 #define SZD_BUF         32768U
 #define SZD_AES_CYCLES  19              /* 7-Zip's default key stretching */
-#define SZD_AES_PROPS   18              /* two bytes, then a 16-byte IV   */
 
 /* One folder of the new archive. */
 typedef struct {
@@ -3574,7 +3376,7 @@ typedef struct {
     unsigned delta;
     uint8_t  lzProp;                    /* LZMA2's property byte          */
     int      aes;
-    uint8_t  aesProps[SZD_AES_PROPS];
+    uint8_t  aesProps[SZW_AES_PROPS];
     uint32_t unpack;                    /* the kept files' bytes          */
     uint32_t mainPack;                  /* what the main coder produced   */
     uint32_t packSize;                  /* what went into the archive     */
@@ -3651,8 +3453,8 @@ static void SzdNewIv( SzdJob *j, uint8_t iv[16] )
 }
 
 /* The key from the archive's password - no salt, as 7-Zip writes it - and
- * the coder properties for a new IV. */
-static int SzdAesBegin( SzdJob *j, uint8_t props[SZD_AES_PROPS], uint8_t iv[16] )
+ * the coder properties for a new IV, which SzwOutAes takes from them. */
+static int SzdAesBegin( SzdJob *j, uint8_t props[SZW_AES_PROPS] )
 {
     if ( !j->a->havePw ) return SZ_ERR_PASSWORD;
     if ( !j->haveKey )
@@ -3663,96 +3465,24 @@ static int SzdAesBegin( SzdJob *j, uint8_t props[SZD_AES_PROPS], uint8_t iv[16] 
         memset( key, 0, sizeof( key ) );
         j->haveKey = 1;
     }
-    SzdNewIv( j, iv );
     props[0] = (uint8_t)( 0x40 | SZD_AES_CYCLES );  /* an IV, no salt   */
     props[1] = 0x0F;                                /* the IV: 16 bytes */
-    memcpy( props + 2, iv, 16 );
+    SzdNewIv( j, props + 2 );
     return SZ_OK;
-}
-
-/* Where a coder's output goes: the archive or a buffer, through AES-CBC
- * when 'rk' is set.  'plain' counts what came in, 'written' what went out -
- * the second rounded up to whole 16-byte blocks when encrypting. */
-typedef struct {
-    FILE          *f;
-    HBuf          *mem;
-    const uint8_t *rk;
-    uint8_t        iv[16];
-    uint8_t        blk[16];
-    unsigned       have;
-    uint32_t       plain, written;
-} SzdOut;
-
-static int SzdRaw( SzdOut *o, const uint8_t *data, uint32_t len )
-{
-    o->written += len;
-    if ( o->mem )
-    {
-        HPut( o->mem, data, len );
-        return !o->mem->failed;
-    }
-    return fwrite( data, 1, (size_t)len, o->f ) == (size_t)len;
-}
-
-static void SzdBlock( SzdOut *o )
-{
-    unsigned k;
-
-    for ( k = 0; k < 16; k++ ) o->blk[k] ^= o->iv[k];
-    aes_encrypt( o->rk, 14, o->blk, o->blk );
-    memcpy( o->iv, o->blk, 16 );
-    o->have = 0;
-}
-
-static int SzdPut( void *user, const uint8_t *data, uint32_t len )
-{
-    SzdOut *o = (SzdOut *)user;
-
-    o->plain += len;
-    if ( !o->rk ) return SzdRaw( o, data, len );
-    while ( len > 0 )
-    {
-        unsigned take = 16 - o->have;
-        if ( take > len ) take = (unsigned)len;
-        memcpy( o->blk + o->have, data, take );
-        o->have += take;
-        data += take;
-        len  -= take;
-        if ( o->have == 16 )
-        {
-            SzdBlock( o );
-            if ( !SzdRaw( o, o->blk, 16 ) ) return 0;
-        }
-    }
-    return 1;
-}
-
-/* The last block, padded with zeros as 7-Zip pads it. */
-static int SzdPutEnd( SzdOut *o )
-{
-    if ( !o->rk || o->have == 0 ) return 1;
-    memset( o->blk + o->have, 0, 16 - o->have );
-    SzdBlock( o );
-    return SzdRaw( o, o->blk, 16 );
 }
 
 /*---- The kept bytes, back out of the scratch file ------------------------- */
 typedef struct {
-    FILE    *f;
-    SzdJob  *j;
-    int      err;
-    int      filter;
-    unsigned delta, dPos;
-    uint8_t  dHist[256];
-    BcjEnc   bcj;
-    uint8_t *bbuf;
-    uint32_t bHave, bDone, bPos;
-    int      bEof;
+    FILE       *f;
+    SzdJob     *j;
+    int         err;
+    SzwFilterIn fin;          /* SzdRawRead through the folder's filter */
 } SzdIn;
 
-static uint32_t SzdRawRead( SzdIn *in, uint8_t *buf, uint32_t len )
+static uint32_t SzdRawRead( void *user, uint8_t *buf, uint32_t len )
 {
-    size_t n = fread( buf, 1, (size_t)len, in->f );
+    SzdIn *in = (SzdIn *)user;
+    size_t n  = fread( buf, 1, (size_t)len, in->f );
 
     if ( n == 0 && ferror( in->f ) ) in->err = SZ_ERR_READ;
     return (uint32_t)n;
@@ -3763,49 +3493,9 @@ static uint32_t SzdRawRead( SzdIn *in, uint8_t *buf, uint32_t len )
 static uint32_t SzdRead( void *user, uint8_t *buf, uint32_t len )
 {
     SzdIn *in = (SzdIn *)user;
-    uint32_t n;
 
     if ( in->err || in->j->cancelled ) return 0;
-    if ( in->filter == SZ_F_DELTA )
-    {
-        unsigned i;
-        unsigned k = in->dPos;
-
-        n = SzdRawRead( in, buf, len );
-        for ( i = 0; i < n; i++ )
-        {
-            uint8_t cur = buf[i];
-            buf[i] = (uint8_t)( cur - in->dHist[k] );
-            in->dHist[k] = cur;
-            if ( ++k == in->delta ) k = 0;
-        }
-        in->dPos = k;
-        return n;
-    }
-    if ( in->filter != SZ_F_BCJ_X86 ) return SzdRawRead( in, buf, len );
-
-    if ( in->bPos == in->bDone )
-    {
-        uint32_t tail = in->bHave - in->bDone;
-        if ( tail ) memmove( in->bbuf, in->bbuf + in->bDone, tail );
-        in->bHave = tail;
-        in->bDone = in->bPos = 0;
-        while ( !in->bEof && in->bHave < SZD_BUF )
-        {
-            uint32_t got = SzdRawRead( in, in->bbuf + in->bHave, SZD_BUF - in->bHave );
-            if ( got == 0 ) in->bEof = 1;
-            in->bHave += got;
-        }
-        if ( in->bHave == 0 ) return 0;
-        in->bDone = BcjEncChunk( &in->bcj, in->bbuf, in->bHave );
-        if ( in->bEof ) in->bDone = in->bHave;      /* the tail as it is */
-        if ( in->bDone == 0 ) return 0;
-    }
-    n = in->bDone - in->bPos;
-    if ( n > len ) n = len;
-    memcpy( buf, in->bbuf + in->bPos, n );
-    in->bPos += n;
-    return n;
+    return SzwFilterRead( &in->fin, buf, len );
 }
 
 typedef struct {
@@ -3850,8 +3540,7 @@ static int SzdRebuild( SzdJob *j, SzdFolder *fo, const uint8_t *want, uint8_t *b
     SzFolder  *sf  = &a->folders[fo->src];
     FILE      *spill;
     SzdIn      in;
-    SzdOut     o;
-    uint8_t    iv[16];
+    SzwOut     o;
     uint32_t   inT = 0, outT = 0;
     int        rc;
 
@@ -3881,20 +3570,22 @@ static int SzdRebuild( SzdJob *j, SzdFolder *fo, const uint8_t *want, uint8_t *b
     o.f = j->out;
     if ( rc == SZ_OK && fo->aes )
     {
-        rc = SzdAesBegin( j, fo->aesProps, iv );
-        o.rk = j->rk;
-        memcpy( o.iv, iv, 16 );
+        rc = SzdAesBegin( j, fo->aesProps );
+        if ( rc == SZ_OK ) SzwOutAes( &o, j->rk, fo->aesProps );
     }
 
     memset( &in, 0, sizeof( in ) );
-    in.f      = spill;
-    in.j      = j;
-    in.filter = fo->filter;
-    in.delta  = fo->delta;
+    in.f           = spill;
+    in.j           = j;
+    in.fin.raw     = SzdRawRead;
+    in.fin.rawUser = &in;
+    if ( fo->filter == SZ_F_DELTA ) in.fin.delta = fo->delta;
     if ( rc == SZ_OK && fo->filter == SZ_F_BCJ_X86 )
     {
-        in.bbuf = (uint8_t *)malloc( SZD_BUF );
-        if ( !in.bbuf ) rc = SZ_ERR_MEMORY;
+        in.fin.bcj      = 1;
+        in.fin.bbufSize = SZD_BUF;
+        in.fin.bbuf     = (uint8_t *)malloc( SZD_BUF );
+        if ( !in.fin.bbuf ) rc = SZ_ERR_MEMORY;
     }
 
     if ( rc == SZ_OK && fo->method == SZ_M_LZMA2 )
@@ -3906,7 +3597,7 @@ static int SzdRebuild( SzdJob *j, SzdFolder *fo, const uint8_t *want, uint8_t *b
         fo->lzProp = Lzma2EncPropByte( &p );
         ep.j = j;
         ep.last = 0;
-        rc = Lzma2Encode( &p, SzdRead, &in, SzdPut, &o,
+        rc = Lzma2Encode( &p, SzdRead, &in, SzwOutPut, &o,
                           SzdEncProgress, &ep, &inT, &outT );
         if ( rc == SZ_OK && ep.last < inT ) SzdTick( j, inT - ep.last );
     }
@@ -3917,75 +3608,29 @@ static int SzdRebuild( SzdJob *j, SzdFolder *fo, const uint8_t *want, uint8_t *b
             uint32_t n = SzdRead( &in, buf, SZD_BUF );
             if ( n == 0 ) break;
             inT += n;
-            if ( !SzdPut( &o, buf, n ) ) { rc = SZ_ERR_WRITE; break; }
+            if ( !SzwOutPut( &o, buf, n ) ) { rc = SZ_ERR_WRITE; break; }
             if ( !SzdTick( j, n ) ) { rc = SZ_ERR_CANCEL; break; }
         }
     }
     if ( rc == SZ_OK && j->cancelled ) rc = SZ_ERR_CANCEL;
     if ( rc == SZ_OK && in.err )       rc = in.err;
     if ( rc == SZ_OK && inT != fo->unpack ) rc = SZ_ERR_DATA;
-    if ( rc == SZ_OK && !SzdPutEnd( &o ) ) rc = SZ_ERR_WRITE;
+    if ( rc == SZ_OK && !SzwOutEnd( &o ) ) rc = SZ_ERR_WRITE;
 
     fo->mainPack = o.plain;
     fo->packSize = o.written;
-    if ( in.bbuf ) free( in.bbuf );
+    if ( in.fin.bbuf ) free( in.fin.bbuf );
     ArcDelScratchDone( spill );
     return rc;
 }
 
 /*---- The header ----------------------------------------------------------- */
 
-/* A rebuilt folder's record: the main coder, then the filter, then AES -
- * the order SZWRITE.C writes them in - and the bind pairs between. */
+/* A rebuilt folder's coders, as SZWRITE.C writes them. */
 static void SzdCoders( HBuf *h, const SzdFolder *fo )
 {
-    uint32_t n = 1 + ( fo->filter != SZ_F_NONE ) + ( fo->aes != 0 );
-
-    HNum( h, n );
-    if ( fo->method == SZ_M_COPY )
-    {
-        HByte( h, 0x01 );                  /* Copy: 1-byte id, no props */
-        HByte( h, 0x00 );
-    }
-    else
-    {
-        HByte( h, 0x21 );                  /* LZMA2 */
-        HByte( h, 0x21 );
-        HNum( h, 1 );
-        HByte( h, fo->lzProp );
-    }
-    if ( fo->filter == SZ_F_BCJ_X86 )
-    {
-        HByte( h, 0x04 );
-        HByte( h, 0x03 ); HByte( h, 0x03 ); HByte( h, 0x01 ); HByte( h, 0x03 );
-    }
-    else if ( fo->filter == SZ_F_DELTA )
-    {
-        HByte( h, 0x21 );
-        HByte( h, 0x03 );
-        HNum( h, 1 );
-        HByte( h, (uint8_t)( fo->delta - 1 ) );
-    }
-    if ( fo->aes )
-    {
-        HByte( h, 0x24 );                  /* 4-byte id, has props */
-        HByte( h, 0x06 ); HByte( h, 0xF1 ); HByte( h, 0x07 ); HByte( h, 0x01 );
-        HNum( h, SZD_AES_PROPS );
-        HPut( h, fo->aesProps, SZD_AES_PROPS );
-    }
-    /* Bind pairs, (in, out): the filter reads the main coder's output, and
-     * the main coder reads what AES decrypts.  The one input left over -
-     * AES's, or the main coder's - is the packed stream. */
-    if ( fo->filter != SZ_F_NONE )
-    {
-        HNum( h, 1 );
-        HNum( h, 0 );
-    }
-    if ( fo->aes )
-    {
-        HNum( h, 0 );
-        HNum( h, n - 1 );
-    }
+    SzwCoders( h, fo->method == SZ_M_COPY, fo->lzProp, fo->filter == SZ_F_BCJ_X86,
+               fo->filter == SZ_F_DELTA ? fo->delta : 0, fo->aes ? fo->aesProps : NULL );
 }
 
 static void SzdUnpackSizes( HBuf *h, const SzdFolder *fo )
@@ -4195,145 +3840,21 @@ static int SzdHeader( SzdJob *j, HBuf *h, const uint8_t *del, SzdFolder *ofo,
     return h->failed ? SZ_ERR_MEMORY : SZ_OK;
 }
 
-typedef struct { const uint8_t *p; uint32_t len, pos; } SzdMemIn;
-
-static uint32_t SzdMemRead( void *user, uint8_t *buf, uint32_t len )
-{
-    SzdMemIn *m = (SzdMemIn *)user;
-    uint32_t  n = m->len - m->pos;
-
-    if ( n > len ) n = len;
-    if ( n ) memcpy( buf, m->p + m->pos, n );
-    m->pos += n;
-    return n;
-}
-
-/* The header after the packed data, packed with LZMA (and AES if the old one
- * was encrypted) unless that saves nothing, then the start header in front.
- * 'base' is where the start header goes: past a self-extractor's stub. */
+/* The header after the packed data, and the start header in front of it at
+ * 'base', past a self-extractor's stub (SzwFinish).  An encrypted header is
+ * encrypted again with a new IV; an empty one needs no key. */
 static int SzdFinish( SzdJob *j, HBuf *h, long base )
 {
-    HBuf           packed, rec;
-    const uint8_t *hdr = h->p;
-    uint32_t       hdrLen = h->len;
-    uint32_t       nextOff, nextCrc, sc;
-    long           hdrPos = ftell( j->out );
-    uint8_t        start[32];
-    int            rc = SZ_OK;
+    uint8_t props[SZW_AES_PROPS];
+    int     rc;
 
-    memset( &packed, 0, sizeof( packed ) );
-    memset( &rec, 0, sizeof( rec ) );
-    if ( hdrPos < 0 ) return SZ_ERR_WRITE;
-
-    if ( hdrLen > 0 && ( hdrLen > 128 || j->a->hdrEncrypted ) )
+    if ( !j->a->hdrEncrypted || h->len == 0 )
     {
-        LzmaEncProps p;
-        SzdMemIn     m;
-        SzdOut       o;
-        uint8_t      lzProps[5], aesProps[SZD_AES_PROPS], iv[16];
-        uint32_t     inT = 0, outT = 0;
-        int          prc = SZ_OK;           /* how the packing itself went */
-
-        memset( &o, 0, sizeof( o ) );
-        o.mem = &packed;
-        if ( j->a->hdrEncrypted )
-        {
-            rc = SzdAesBegin( j, aesProps, iv );
-            o.rk = j->rk;
-            memcpy( o.iv, iv, 16 );
-        }
-        m.p = h->p; m.len = h->len; m.pos = 0;
-        LzmaEncPropsInit( &p, SzwDictFor( hdrLen ) );
-        LzmaEncPropsBytes( &p, lzProps );
-        if ( rc == SZ_OK )
-            prc = LzmaEncode( &p, SzdMemRead, &m, SzdPut, &o, 0, 0, &inT, &outT );
-        if ( prc == SZ_OK && !SzdPutEnd( &o ) ) prc = SZ_ERR_MEMORY;
-        if ( prc == SZ_OK && packed.failed )   prc = SZ_ERR_MEMORY;
-
-        /* The packing runs from memory to memory, so it fails only for want
-         * of memory - the encoder alone wants over a megabyte, even for a
-         * small header.  A plain header is then written as it is, just as
-         * SzWriteArchive does when it makes an archive; the delete has done
-         * all its work by now and is not thrown away over an option.  An
-         * encrypted header has to be packed, so there the failure stands. */
-        if ( prc != SZ_OK && j->a->hdrEncrypted )
-            rc = prc;
-
-        /* Plain, a header has to be worth packing; encrypted, it is packed
-         * whatever the saving, since that is how it gets encrypted. */
-        if ( rc == SZ_OK && prc == SZ_OK && ( o.rk || o.written + 32 < hdrLen ) )
-        {
-            HByte( &rec, k7zEncodedHeader );
-            HByte( &rec, k7zPackInfo );
-            HNum( &rec, (uint32_t)( hdrPos - base - 32 ) );
-            HNum( &rec, 1 );
-            HByte( &rec, k7zSize );
-            HNum( &rec, o.written );
-            HByte( &rec, k7zEnd );
-            HByte( &rec, k7zUnpackInfo );
-            HByte( &rec, k7zFolder );
-            HNum( &rec, 1 );
-            HByte( &rec, 0 );
-            HNum( &rec, o.rk ? 2 : 1 );
-            HByte( &rec, 0x23 );            /* LZMA: 3-byte id, has props */
-            HByte( &rec, 0x03 ); HByte( &rec, 0x01 ); HByte( &rec, 0x01 );
-            HNum( &rec, 5 );
-            HPut( &rec, lzProps, 5 );
-            if ( o.rk )
-            {
-                HByte( &rec, 0x24 );
-                HByte( &rec, 0x06 ); HByte( &rec, 0xF1 );
-                HByte( &rec, 0x07 ); HByte( &rec, 0x01 );
-                HNum( &rec, SZD_AES_PROPS );
-                HPut( &rec, aesProps, SZD_AES_PROPS );
-                HNum( &rec, 0 );            /* LZMA reads what AES gives */
-                HNum( &rec, 1 );
-            }
-            HByte( &rec, k7zCodersUnpackSize );
-            HNum( &rec, hdrLen );
-            if ( o.rk ) HNum( &rec, o.plain );
-            HByte( &rec, k7zCRC );
-            HByte( &rec, 1 );
-            HUInt32( &rec, Crc32Calc( h->p, h->len ) );
-            HByte( &rec, k7zEnd );
-            HByte( &rec, k7zEnd );
-            if ( rec.failed ) rc = SZ_ERR_MEMORY;
-            else if ( fwrite( packed.p, 1, packed.len, j->out ) != packed.len )
-                rc = SZ_ERR_WRITE;
-            else
-            {
-                hdrPos = ftell( j->out );
-                hdr = rec.p;
-                hdrLen = rec.len;
-            }
-        }
+        return SzwFinish( j->out, base, h, NULL, NULL, NULL );
     }
-    if ( rc == SZ_OK && hdrLen && fwrite( hdr, 1, hdrLen, j->out ) != hdrLen )
-        rc = SZ_ERR_WRITE;
-
-    if ( rc == SZ_OK )
-    {
-        nextOff = hdrLen ? (uint32_t)( hdrPos - base - 32 ) : 0;
-        nextCrc = hdrLen ? Crc32Calc( hdr, hdrLen ) : 0;
-        memset( start, 0, sizeof( start ) );
-        memcpy( start, g_sig, 6 );
-        start[7] = 4;
-        start[12] = (uint8_t)nextOff;           start[13] = (uint8_t)( nextOff >> 8 );
-        start[14] = (uint8_t)( nextOff >> 16 ); start[15] = (uint8_t)( nextOff >> 24 );
-        start[20] = (uint8_t)hdrLen;            start[21] = (uint8_t)( hdrLen >> 8 );
-        start[22] = (uint8_t)( hdrLen >> 16 );  start[23] = (uint8_t)( hdrLen >> 24 );
-        start[28] = (uint8_t)nextCrc;           start[29] = (uint8_t)( nextCrc >> 8 );
-        start[30] = (uint8_t)( nextCrc >> 16 ); start[31] = (uint8_t)( nextCrc >> 24 );
-        sc = Crc32Calc( start + 12, 20 );
-        start[8]  = (uint8_t)sc;                start[9]  = (uint8_t)( sc >> 8 );
-        start[10] = (uint8_t)( sc >> 16 );      start[11] = (uint8_t)( sc >> 24 );
-        if ( fseek( j->out, base, SEEK_SET ) != 0 ||
-             fwrite( start, 1, 32, j->out ) != 32 || fflush( j->out ) != 0 )
-            rc = SZ_ERR_WRITE;
-    }
-    free( packed.p );
-    free( rec.p );
-    return rc;
+    rc = SzdAesBegin( j, props );
+    if ( rc != SZ_OK ) return rc;
+    return SzwFinish( j->out, base, h, j->rk, props, NULL );
 }
 
 /*---- The entry point ------------------------------------------------------ */

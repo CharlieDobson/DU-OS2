@@ -46,6 +46,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "lzmaenc.h"
+#include "crc32.h"      /* g_crc32Table: the match finder's hash */
 
 /*---- Format constants ----------------------------------------------------- */
 #define kNumOpts               ( 1 << 12 )
@@ -125,7 +126,6 @@ static const uint8_t kShortRepNextStates[kNumStates] = { 9, 9, 9, 9, 9, 9, 9, 11
 /*---- Tables built once ---------------------------------------------------- */
 static uint32_t g_probPrices[kBitModelTotal >> kNumMoveReducingBits];
 static uint8_t  g_log2[256];
-static uint32_t g_crc[256];
 static int      g_tablesBuilt = 0;
 
 #define GET_PRICE( prob, bit ) \
@@ -163,14 +163,7 @@ static void BuildTables( void )
     g_log2[1] = 0;
     for ( i = 2; i < 256; i++ ) g_log2[i] = (uint8_t)( g_log2[i >> 1] + 1 );
 
-    for ( i = 0; i < 256; i++ )
-    {
-        uint32_t r = i;
-        int      k;
-        for ( k = 0; k < 8; k++ )
-            r = ( r & 1 ) ? ( ( r >> 1 ) ^ 0xEDB88320UL ) : ( r >> 1 );
-        g_crc[i] = r;
-    }
+    (void)Crc32Init();                       /* fills g_crc32Table */
     g_tablesBuilt = 1;
 }
 
@@ -194,20 +187,7 @@ static uint32_t PosSlot( uint32_t dist )
 /*===========================================================================
  * Range encoder
  *===========================================================================*/
-typedef struct {
-    uint32_t low;
-    uint32_t carry;           /* bit 32 of the SDK's 64-bit 'low'           */
-    uint32_t range;
-    uint8_t  cache;
-    uint32_t cacheSize;
-    uint8_t *buf;
-    uint32_t bufPos;
-    uint32_t written;
-    LzmaEncWrite write;       /* NULL for LZMA2: 'buf' holds one chunk      */
-    void    *user;
-    int      failed;
-    int      overflow;        /* an LZMA2 chunk outgrew 'buf' - see below   */
-} CRangeEnc;
+typedef LzmaRangeEnc CRangeEnc;   /* LZMAENC.H */
 
 static void RcFlushBuf( CRangeEnc *rc )
 {
@@ -220,7 +200,7 @@ static void RcFlushBuf( CRangeEnc *rc )
 
 static void RcWriteByte( CRangeEnc *rc, uint8_t b )
 {
-    if ( rc->bufPos == OUT_BUFSIZE )
+    if ( rc->bufPos == rc->bufSize )
     {
         /* LZMA2 ends every chunk well before this (LZMA2_SYMBOL_MAX), so
          * this is a bug guard: the chunk is refused, never cut short. */
@@ -316,6 +296,28 @@ static void RcFlush( CRangeEnc *rc )
 static uint32_t RcPending( const CRangeEnc *rc )
 {
     return rc->bufPos + rc->cacheSize + 4;
+}
+
+/* The coder's face for BCJ2 (LZMAENC.H).  RcEncodeBit stays static, so the
+ * encoder's own calls are not made through these. */
+void LzmaRcStart( LzmaRangeEnc *rc, uint8_t *buf, uint32_t bufSize,
+                  LzmaEncWrite write, void *user )
+{
+    rc->buf     = buf;
+    rc->bufSize = bufSize;
+    rc->write   = write;
+    rc->user    = user;
+    RcInit( rc );
+}
+
+void LzmaRcBit( LzmaRangeEnc *rc, uint16_t *prob, unsigned bit )
+{
+    RcEncodeBit( rc, prob, bit );
+}
+
+void LzmaRcEnd( LzmaRangeEnc *rc )
+{
+    RcFlush( rc );
 }
 
 /*---- Bit trees ------------------------------------------------------------ */
@@ -828,11 +830,11 @@ static void SkipMatchesSpec( CLzmaEnc *e, uint32_t lenLimit, uint32_t curMatch )
  * and an equal first byte means the first two (or three) bytes are equal -
  * which is why only cur[0] is ever compared before extending those. */
 #define HASH4_CALC( e, cur, h2, h3, hv ) \
-    { uint32_t t = g_crc[(cur)[0]] ^ (cur)[1]; \
+    { uint32_t t = g_crc32Table[(cur)[0]] ^ (cur)[1]; \
       h2 = t & ( kHash2Size - 1 ); \
       t ^= (uint32_t)(cur)[2] << 8; \
       h3 = t & ( kHash3Size - 1 ); \
-      hv = ( t ^ ( g_crc[(cur)[3]] << 5 ) ) & (e)->hashMask; }
+      hv = ( t ^ ( g_crc32Table[(cur)[3]] << 5 ) ) & (e)->hashMask; }
 
 /* Matches at the finder's position, as (len, dist-1) pairs in increasing
  * length; advances the finder by one.  Returns the number of uint32_t values. */
@@ -1959,6 +1961,7 @@ static int EncRun( const LzmaEncProps *props,
     e->opt      = (COptimal *)calloc( kNumOpts, sizeof( COptimal ) );
     e->litProbs = (CProb *)malloc( ( (uint32_t)0x300 << ( e->lc + e->lp ) ) * sizeof( CProb ) );
     e->rc.buf   = (uint8_t *)malloc( OUT_BUFSIZE );
+    e->rc.bufSize = OUT_BUFSIZE;
     if ( lzma2 )
     {
         e->saved = (CSaved *)calloc( 1, sizeof( CSaved ) );

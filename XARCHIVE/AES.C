@@ -235,15 +235,9 @@ void aes_decrypt(const uint8_t *rk, int nr,
 void aes128_encrypt(const uint8_t rk[176],
                     const uint8_t in[16], uint8_t out[16])
 { aes_encrypt(rk, 10, in, out); }
-void aes128_decrypt(const uint8_t rk[176],
-                    const uint8_t in[16], uint8_t out[16])
-{ aes_decrypt(rk, 10, in, out); }
 void aes256_encrypt(const uint8_t rk[240],
                     const uint8_t in[16], uint8_t out[16])
 { aes_encrypt(rk, 14, in, out); }
-void aes256_decrypt(const uint8_t rk[240],
-                    const uint8_t in[16], uint8_t out[16])
-{ aes_decrypt(rk, 14, in, out); }
 
 int aes_cbc_encrypt(const uint8_t *rk, int nr, const uint8_t iv[16],
                     const uint8_t *in, uint8_t *out, int len)
@@ -261,28 +255,3 @@ int aes_cbc_encrypt(const uint8_t *rk, int nr, const uint8_t iv[16],
     }
     return 0;
 }
-
-int aes_cbc_decrypt(const uint8_t *rk, int nr, const uint8_t iv[16],
-                    const uint8_t *in, uint8_t *out, int len)
-{
-    uint8_t prev[16], ct[16];
-    int i, j;
-    if (len <= 0 || (len & 15))
-        return -1;
-    memcpy(prev, iv, 16);
-    for (i = 0; i < len; i += 16) {
-        memcpy(ct, in + i, 16);             /* save (in case in == out) */
-        aes_decrypt(rk, nr, in + i, out + i);
-        for (j = 0; j < 16; j++)
-            out[i+j] ^= prev[j];
-        memcpy(prev, ct, 16);
-    }
-    return 0;
-}
-
-int aes128_cbc_encrypt(const uint8_t rk[176], const uint8_t iv[16],
-                       const uint8_t *in, uint8_t *out, int len)
-{ return aes_cbc_encrypt(rk, 10, iv, in, out, len); }
-int aes128_cbc_decrypt(const uint8_t rk[176], const uint8_t iv[16],
-                       const uint8_t *in, uint8_t *out, int len)
-{ return aes_cbc_decrypt(rk, 10, iv, in, out, len); }

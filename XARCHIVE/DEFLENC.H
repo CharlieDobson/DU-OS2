@@ -47,7 +47,4 @@ uint32_t DeflOutBytes( DeflEnc *d );
 
 void DeflFree( DeflEnc *d );
 
-/* What DeflCreate allocates, for the memory estimate. */
-uint32_t DeflMemNeeded( void );
-
 #endif /* DEFLENC_H */

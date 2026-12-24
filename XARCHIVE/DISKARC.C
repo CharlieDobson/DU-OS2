@@ -18,7 +18,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <direct.h>      /* _mkdir */
 
 #include "diskarc.h"
 #include "platform.h"    /* SetFileDosMTime */
@@ -100,25 +99,13 @@ static void DiskTrim( DiskArchive *d )
     if ( ne ) { d->entries = ne; d->entryCap = n; }
 }
 
-/*---- Little-endian field readers ----------------------------------------- */
-static uint32_t GetU16( const uint8_t *p )
-{
-    return (uint32_t)p[0] | ( (uint32_t)p[1] << 8 );
-}
-
-static uint32_t GetU32( const uint8_t *p )
-{
-    return (uint32_t)p[0] | ( (uint32_t)p[1] << 8 ) |
-           ( (uint32_t)p[2] << 16 ) | ( (uint32_t)p[3] << 24 );
-}
-
 /* A directory record's first cluster.  The low word only: this reader opens
  * FAT12 and FAT16 alone (ParseBoot), and there the word at 14h is not part
  * of the cluster number - OS/2, and NT for its OS/2 programs, keep a file's
  * extended-attribute handle in it.  Only FAT32 puts the high word there. */
 static uint32_t FirstCluster( const uint8_t *rec )
 {
-    return GetU16( rec + 0x1A );
+    return ArcGet16( rec + 0x1A );
 }
 
 /*---- Boot-sector / BPB geometry ------------------------------------------ *
@@ -132,15 +119,15 @@ static int ParseBoot( const uint8_t *bs, long fileLen, DiskArchive *d )
     uint32_t tot16, tot32, total, media;
     uint32_t rootSecs, dataSecs, clusters, firstData;
 
-    bps     = GetU16( bs + 0x0B );
+    bps     = ArcGet16( bs + 0x0B );
     spc     = bs[0x0D];
-    resv    = GetU16( bs + 0x0E );
+    resv    = ArcGet16( bs + 0x0E );
     nfat    = bs[0x10];
-    rootEnt = GetU16( bs + 0x11 );
-    tot16   = GetU16( bs + 0x13 );
+    rootEnt = ArcGet16( bs + 0x11 );
+    tot16   = ArcGet16( bs + 0x13 );
     media   = bs[0x15];
-    spf     = GetU16( bs + 0x16 );
-    tot32   = GetU32( bs + 0x20 );
+    spf     = ArcGet16( bs + 0x16 );
+    tot32   = ArcGet32( bs + 0x20 );
 
     /* Bytes/sector must be a valid power-of-two sector size. */
     if ( bps != 512 && bps != 1024 && bps != 2048 && bps != 4096 )
@@ -266,12 +253,12 @@ static uint32_t FatEntry( DiskArchive *d, uint32_t cluster )
     {
         off = cluster * 2;
         if ( off + 1 >= d->fatBytes ) return 0xFFFF;
-        return GetU16( d->fat + off );
+        return ArcGet16( d->fat + off );
     }
     /* FAT12: 1.5 bytes per entry. */
     off = cluster + ( cluster >> 1 );
     if ( off + 1 >= d->fatBytes ) return 0xFFF;
-    val = GetU16( d->fat + off );
+    val = ArcGet16( d->fat + off );
     if ( cluster & 1 ) val >>= 4;
     else               val &= 0x0FFF;
     return val;
@@ -357,7 +344,7 @@ static void LfnPart( const uint8_t *rec, char *lfn )
     base = ( seq - 1 ) * 13;
     for ( k = 0; k < 13; k++ )
     {
-        cu = GetU16( rec + ofs[k] );
+        cu = ArcGet16( rec + ofs[k] );
         if ( cu == 0x0000 || cu == 0xFFFF ) continue;   /* leave the '\0' */
         if ( base + k >= SZ_MAX_NAME - 1 ) continue;
         lfn[base + k] = ( cu < 0x100 ) ? (char)cu : '_';
@@ -441,11 +428,11 @@ static void AddEntry( DiskArchive *d, const char *prefix, const char *name,
 
     e = &d->entries[d->numEntries++];
     lstrcpyn( e->name, path, SZ_MAX_NAME );
-    e->size         = GetU32( rec + 0x1C );
+    e->size         = ArcGet32( rec + 0x1C );
     e->crc          = 0;
     e->methodCode   = 0;
-    e->modTime      = (uint16_t)GetU16( rec + 0x16 );
-    e->modDate      = (uint16_t)GetU16( rec + 0x18 );
+    e->modTime      = (uint16_t)ArcGet16( rec + 0x16 );
+    e->modDate      = (uint16_t)ArcGet16( rec + 0x18 );
     e->attrib       = attr;
     e->isDir        = ( attr & ATTR_DIRECTORY ) ? 1 : 0;
     e->firstCluster = cluster;
@@ -616,49 +603,6 @@ const char *DiskFsName( DiskArchive *d )
 }
 
 /*===========================================================================
- * Path helpers (mirrors of the ZIPARC copies)
- *===========================================================================*/
-static void MakeDirs( const char *path, int includeLast )
-{
-    char  buf[SZ_MAX_NAME * 2];
-    char *p;
-
-    lstrcpyn( buf, path, sizeof( buf ) );
-    p = buf;
-    if ( p[0] && p[1] == ':' ) p += 2;
-    if ( *p == '\\' ) p++;
-
-    for ( ; *p; p++ )
-        if ( *p == '\\' )
-        {
-            *p = '\0';
-            _mkdir( buf );
-            *p = '\\';
-        }
-    if ( includeLast )
-        _mkdir( buf );
-}
-
-/* destDir\name with the name made filesystem-safe (ArcFsName, ARCFILE.C). */
-static void BuildOut( char *dst, int dstSize,
-                      const char *destDir, const char *name, int isDir )
-{
-    char        fsname[SZ_MAX_NAME];
-    const char *s = fsname;
-    int         n = 0;
-
-    ArcFsName( fsname, sizeof( fsname ), name, isDir );
-    if ( destDir && destDir[0] )
-    {
-        while ( destDir[n] && n < dstSize - 2 ) { dst[n] = destDir[n]; n++; }
-        /* '/' counts as a separator too - see BuildPath in SZARC.C. */
-        if ( n > 0 && dst[n-1] != '\\' && dst[n-1] != '/' ) dst[n++] = '\\';
-    }
-    while ( *s && n < dstSize - 1 ) dst[n++] = *s++;
-    dst[n] = '\0';
-}
-
-/*===========================================================================
  * Extraction
  *===========================================================================*/
 static int DiskExtractIndex( DiskArchive *d, int idx, const char *destDir )
@@ -672,7 +616,7 @@ static int DiskExtractIndex( DiskArchive *d, int idx, const char *destDir )
 
     if ( destDir )
     {
-        BuildOut( outPath, sizeof( outPath ), destDir, e->name, e->isDir );
+        ArcBuildOut( outPath, sizeof( outPath ), destDir, e->name, e->isDir );
         /* Nothing to create, or skipped/cancelled at the 8.3 prompt - see
          * ArcNameVerdict in ARCDEFS.H. */
         if ( ArcNameVerdict() == ARC_NAME_ABORT ) return SZ_ERR_CANCEL;
@@ -683,7 +627,7 @@ static int DiskExtractIndex( DiskArchive *d, int idx, const char *destDir )
     {
         if ( destDir && !ArcFlattenPaths() )
         {
-            MakeDirs( outPath, 1 );
+            ArcMakeDirs( outPath, 1 );
             SetFileDosAttr( outPath, e->attrib, 1 );
         }
         return SZ_OK;
@@ -693,7 +637,7 @@ static int DiskExtractIndex( DiskArchive *d, int idx, const char *destDir )
 
     if ( destDir )
     {
-        MakeDirs( outPath, 0 );
+        ArcMakeDirs( outPath, 0 );
         out = fopen( outPath, "wb" );
         if ( !out ) return SZ_ERR_WRITE;
     }
@@ -729,7 +673,7 @@ static int DiskExtractIndex( DiskArchive *d, int idx, const char *destDir )
     }
 
     if ( clbuf ) free( clbuf );
-    if ( out )   fclose( out );
+    if ( out && fclose( out ) != 0 && rc == SZ_OK ) rc = SZ_ERR_WRITE;
 
     if ( rc == SZ_OK )
     {
@@ -744,22 +688,15 @@ static int DiskExtractIndex( DiskArchive *d, int idx, const char *destDir )
     return rc;
 }
 
+/* Every entry is DiskExtractItems over a NULL list. */
 int DiskExtractAll( DiskArchive *d, const char *destDir,
                     SzProgress prog, void *user )
 {
-    int i, rc;
-    if ( !d ) return SZ_ERR_FORMAT;
-    for ( i = 0; i < d->numEntries; i++ )
-    {
-        if ( !d->entries[i].name[0] ) continue;
-        if ( prog && !prog( user, i, d->numEntries, d->entries[i].name ) )
-            return SZ_ERR_CANCEL;
-        rc = DiskExtractIndex( d, i, destDir );
-        if ( rc ) return rc;
-    }
-    return SZ_OK;
+    return DiskExtractItems( d, NULL, d ? d->numEntries : 0, destDir,
+                             prog, user );
 }
 
+/* The entries listed, or every entry when indices is NULL. */
 int DiskExtractItems( DiskArchive *d, const int *indices, int count,
                       const char *destDir, SzProgress prog, void *user )
 {
@@ -767,7 +704,7 @@ int DiskExtractItems( DiskArchive *d, const int *indices, int count,
     if ( !d ) return SZ_ERR_FORMAT;
     for ( k = 0; k < count; k++ )
     {
-        idx = indices[k];
+        idx = indices ? indices[k] : k;
         if ( idx < 0 || idx >= d->numEntries ) continue;
         if ( !d->entries[idx].name[0] ) continue;
         if ( prog && !prog( user, idx, d->numEntries, d->entries[idx].name ) )

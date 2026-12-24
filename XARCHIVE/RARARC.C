@@ -28,12 +28,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <direct.h>      /* _mkdir */
 
 #include "rararc.h"
 #include "rar3dec.h"
 #include "crc32.h"
-#include "volio.h"      /* volume naming + the one-handle volume set */
+#include "rarcomn.h"    /* the volume set, pieces, delete copier */
 #include "arccryp.h"    /* Rar3DeriveKeys, AesCbc* */
 #include "platform.h"   /* SetFileDosMTime */
 
@@ -86,10 +85,6 @@
 #define MHD_VOLUME      0x0001   /* this file is one volume of a set    */
 #define MHD_FIRSTVOL    0x0100   /* ...and it is the first one          */
 
-#define RAR_MAX_VOLUMES 400      /* .r00-.z99 is 2600, but a set that big
-                                  * is past anything this runs on        */
-#define VOL_PATH_MAX    260
-
 #define RAR_METHOD_STORE 0x30
 #define RAR_SALT_LEN     8
 
@@ -111,35 +106,13 @@ static uint32_t Rd32( const uint8_t *p )
 /* RAR has no up-front file count - the entries are discovered while walking
  * the block headers - so the parallel tables start small and double.  Fixed
  * SZ_MAX_FILES tables here would cost ~5 MB for every archive opened. */
-/* One run of an entry's data inside one volume.  An ordinary entry has a
- * single piece; an entry that spans volumes has one per volume it crosses,
- * because the pieces are NOT adjacent - each volume's marker and headers sit
- * between them.  That is the whole difference between RAR volumes and the
- * byte-split sets VOLIO joins on its own. */
-typedef struct {
-    long     off;                        /* offset in the joined stream      */
-    uint32_t len;
-} RarPiece;
-
 struct RarArchive {
-    VolFile  *fp;
-    int       numEntries;
-    int       cap;                       /* entries the tables can hold      */
+    RarCom    c;                         /* the part RAR5ARC.C has too       */
     int       solid;                     /* archive uses solid compression   */
     uint16_t  mainFlags;                 /* the first volume's main header   */
     RarEntry *entries;
-    long     *dataOffset;                /* file offset of the data area     */
     uint16_t *headFlags;                 /* file-header flags                */
 
-    /* Multi-volume.  pieces is a flat pool; pieceFirst/pieceCount index into
-     * it per entry.  volumes is 1 for an ordinary archive, and everything
-     * below behaves exactly as it did before when it is. */
-    int       volumes;
-    int       volIncomplete;             /* set ran out while a file was open */
-    RarPiece *pieces;
-    int       pieceN, pieceCap;
-    int      *pieceFirst;
-    int      *pieceCount;
     uint8_t  *salts;                     /* RAR_SALT_LEN bytes per entry     */
     char     *comment;                   /* archive comment, NULL if none    */
 
@@ -147,11 +120,8 @@ struct RarArchive {
      * entry, so the derived key is cached against the salt it came from:
      * RAR3 key derivation is 262144 rounds of SHA-1, which is a visible pause
      * on era hardware and must not be paid twice for the same entry. */
-    char      password[ AC_MAX_PW + 1 ];
-    int       havePw;
     uint8_t   key[16], iv[16];
     uint8_t   cachedSalt[ RAR_SALT_LEN ];
-    int       keyValid;
 
     /* Encrypted HEADERS (-hp).  Kept separate from the key above even though
      * WinRAR happens to derive both from the same salt: this one comes from
@@ -172,7 +142,7 @@ struct RarArchive {
  * file header, as 64 KB << n.  The decoders were allocating RAR's maximum
  * (4 MB) every time regardless, which is why a RAR - any RAR - could not be
  * opened on a machine where a 7z with a 64 KB dictionary opened fine.  See
- * the banner over Rar2DecodeSized in RAR3DEC.H.
+ * the banner over RarWindowFor in RAR3DEC.H.
  *
  * n == 7 is not a dictionary at all: all three bits set is how RAR marks a
  * DIRECTORY entry, which has no data and therefore no window.  Answering 0
@@ -253,8 +223,8 @@ static void RarReadSubComment( RarArchive *z, const uint8_t *hdr, uint16_t headS
 
     packBuf = (uint8_t *)malloc( (size_t)packSize );
     if ( !packBuf ) return;
-    if ( VolSeek( z->fp, body, SEEK_SET ) != 0 ||
-         VolRead( packBuf, 1, (size_t)packSize, z->fp ) != (size_t)packSize )
+    if ( VolSeek( z->c.fp, body, SEEK_SET ) != 0 ||
+         VolRead( packBuf, 1, (size_t)packSize, z->c.fp ) != (size_t)packSize )
     { free( packBuf ); return; }
 
     outBuf = (uint8_t *)malloc( (size_t)unpSize + 1 );
@@ -266,12 +236,9 @@ static void RarReadSubComment( RarArchive *z, const uint8_t *hdr, uint16_t headS
         memcpy( outBuf, packBuf, (size_t)n );
         rc = ( n == unpSize ) ? SZ_OK : SZ_ERR_DATA;
     }
-    else if ( unpVer >= 29 )
-        rc = Rar3DecodeSized( packBuf, packSize, outBuf, unpSize,
-                              RarWindowFor( unpSize ) );
-    else if ( unpVer >= 20 )
-        rc = Rar2DecodeSized( packBuf, packSize, outBuf, unpSize,
-                              RarWindowFor( unpSize ) );
+    else if ( unpVer >= 20 )                         /* 29 and up: RAR3 */
+        rc = RarDecodeSized( unpVer >= 29, packBuf, packSize, outBuf, unpSize,
+                             RarWindowFor( unpSize ) );
     else
         rc = SZ_ERR_UNSUPPORTED;                    /* RAR 1.x */
 
@@ -311,7 +278,7 @@ static uint32_t RarMaxWinSize( RarArchive *z )
     uint32_t best = 0;
     int      i;
 
-    for ( i = 0; i < z->numEntries; i++ )
+    for ( i = 0; i < z->c.numEntries; i++ )
     {
         uint32_t w = RarWinSize( z->headFlags[i] );
         if ( w > best ) best = w;
@@ -325,11 +292,10 @@ static uint32_t RarMaxWinSize( RarArchive *z )
  *
  *   SOLID    one window for the whole chain, and one member's PACKED bytes in
  *            a buffer at a time.  Nothing grows with the archive.
- *   NON-SOLID a window for the entry, plus its packed bytes AND its unpacked
- *            bytes, all three live at once - RarExtractOne decodes to a
- *            buffer rather than streaming.  So here a single large member is
- *            what decides it, and a 40 MB file inside a RAR costs more than
- *            any dictionary ever could.
+ *   NON-SOLID a window for the entry, plus its packed bytes.  The output goes
+ *            through the window to the file (see RarFileSink), so the
+ *            unpacked size costs nothing; a stored entry streams through a
+ *            small buffer.
  *
  * Members are extracted one at a time either way, so the answer is the worst
  * single member and not a sum.
@@ -339,8 +305,8 @@ static uint32_t RarMaxWinSize( RarArchive *z )
  * largest block, where before the change every RAR of every size peaked at
  * 4.2 MB.  Callers add the slack.
  *-------------------------------------------------------------------------- */
-/* Saturating add.  The three figures below are each a uint32_t read straight
- * out of a header, so a damaged or hostile archive can make them sum past
+/* Saturating add.  The figures below are each a uint32_t read straight out
+ * of a header, so a damaged or hostile archive can make them sum past
  * 4 GB - and a silent wrap here would produce a SMALL number, which is the
  * one direction this estimate must never fail in: it would wave the archive
  * past the check and back into the bare malloc failure the check exists to
@@ -363,7 +329,7 @@ uint32_t RarMemNeeded( RarArchive *z )
     {
         uint32_t win = RarWindowFor( RarMaxWinSize( z ) );
 
-        for ( i = 0; i < z->numEntries; i++ )
+        for ( i = 0; i < z->c.numEntries; i++ )
         {
             uint32_t need;
             if ( z->entries[i].isDir ) continue;
@@ -374,7 +340,7 @@ uint32_t RarMemNeeded( RarArchive *z )
         return best;
     }
 
-    for ( i = 0; i < z->numEntries; i++ )
+    for ( i = 0; i < z->c.numEntries; i++ )
     {
         RarEntry *e = &z->entries[i];
         uint32_t  need;
@@ -383,8 +349,7 @@ uint32_t RarMemNeeded( RarArchive *z )
         if ( e->methodCode == RAR_METHOD_STORE )
             need = 512;                      /* streams through a small buffer */
         else
-            need = RarMemAdd( RarMemAdd( RarWindowFor( RarWinSize( z->headFlags[i] ) ),
-                                         e->packed ), e->size );
+            need = RarMemAdd( RarWindowFor( RarWinSize( z->headFlags[i] ) ), e->packed );
         if ( need > best ) best = need;
     }
     return best;
@@ -396,198 +361,14 @@ const char *RarComment( RarArchive *z )
     return ( z && z->comment && z->comment[0] ) ? z->comment : NULL;
 }
 
-/* Record one run of data for the entry being built.  Returns 0 out of memory.
- * Entries are finished one at a time, so a piece always belongs to the last
- * entry and the pool only ever grows at the end. */
-static int RarAddPiece( RarArchive *z, int entry, long off, uint32_t len )
+/* RAR4's own per-entry tables, to n entries (RarComGrow and RarComTrim). */
+static int RarOwnTables( void *arc, int n )
 {
-    if ( z->pieceN >= z->pieceCap )
-    {
-        int       nc = z->pieceCap ? z->pieceCap * 2 : 32;
-        RarPiece *np = (RarPiece *)realloc( z->pieces,
-                                            (size_t)nc * sizeof( RarPiece ) );
-        if ( !np ) return 0;
-        z->pieces   = np;
-        z->pieceCap = nc;
-    }
-    z->pieces[z->pieceN].off = off;
-    z->pieces[z->pieceN].len = len;
-    if ( z->pieceCount[entry] == 0 )
-        z->pieceFirst[entry] = z->pieceN;
-    z->pieceCount[entry]++;
-    z->pieceN++;
-    return 1;
-}
+    RarArchive *z = (RarArchive *)arc;
 
-/*---- reading an entry's data, which may be in pieces --------------------- *
- * An entry that does not cross a volume join has exactly one piece and this
- * behaves as the plain seek-and-read it replaces.  One that does has the
- * volume's marker and headers sitting between its pieces, so the reader has
- * to step over them - which is why extraction cannot simply read `packed`
- * bytes from the start of the data any more.
- *--------------------------------------------------------------------------*/
-typedef struct {
-    RarArchive *z;
-    int         first, count;      /* the entry's slice of the piece pool */
-    int         pi;                /* piece being read, relative to first */
-    uint32_t    used;              /* bytes taken from that piece         */
-    int         started;
-} RarDataReader;
-
-static void RarDataInit( RarDataReader *r, RarArchive *z, int idx )
-{
-    r->z       = z;
-    r->first   = z->pieceFirst[idx];
-    r->count   = z->pieceCount[idx];
-    r->pi      = 0;
-    r->used    = 0;
-    r->started = 0;
-}
-
-/* Fill buf with exactly len bytes, crossing pieces as needed.  1 on success. */
-static int RarDataRead( RarDataReader *r, void *buf, uint32_t len )
-{
-    uint8_t *p    = (uint8_t *)buf;
-    uint32_t done = 0;
-
-    while ( done < len )
-    {
-        RarPiece *pc;
-        uint32_t  avail, take;
-
-        if ( r->pi >= r->count ) return 0;      /* ran out of data */
-        pc = &r->z->pieces[ r->first + r->pi ];
-
-        if ( !r->started )
-        {
-            if ( VolSeek( r->z->fp, pc->off + (long)r->used, SEEK_SET ) != 0 )
-                return 0;
-            r->started = 1;
-        }
-
-        avail = pc->len - r->used;
-        if ( avail == 0 ) { r->pi++; r->used = 0; r->started = 0; continue; }
-
-        take = ( avail < len - done ) ? avail : len - done;
-        if ( VolRead( p + done, 1, take, r->z->fp ) != take ) return 0;
-        done    += take;
-        r->used += take;
-        if ( r->used >= pc->len ) { r->pi++; r->used = 0; r->started = 0; }
-    }
-    return 1;
-}
-
-/* Make room for one more entry.  Returns 1 on success, 0 when out of memory,
- * and -1 when the entry limit itself is in the way - the caller has to tell
- * those two apart, because one is a broken machine and the other is an
- * archive this machine cannot hold the listing for. */
-static int RarGrow( RarArchive *z )
-{
-    int       n;
-    RarEntry *ne;
-    long     *nd;
-    uint16_t *nf;
-    uint8_t  *ns;
-
-    if ( z->numEntries < z->cap ) return 1;
-    if ( (uint32_t)z->numEntries >= SZ_MAX_FILES ) return -1;
-
-    n = z->cap ? z->cap * 2 : 32;
-    if ( (uint32_t)n > SZ_MAX_FILES ) n = (int)SZ_MAX_FILES;
-    if ( n <= z->numEntries ) return 0;
-
-    ne = (RarEntry *)realloc( z->entries, (size_t)n * sizeof( RarEntry ) );
-    if ( !ne ) return 0;
-    z->entries = ne;
-
-    nd = (long *)realloc( z->dataOffset, (size_t)n * sizeof( long ) );
-    if ( !nd ) return 0;
-    z->dataOffset = nd;
-
-    nf = (uint16_t *)realloc( z->headFlags, (size_t)n * sizeof( uint16_t ) );
-    if ( !nf ) return 0;
-    z->headFlags = nf;
-
-    ns = (uint8_t *)realloc( z->salts, (size_t)n * RAR_SALT_LEN );
-    if ( !ns ) return 0;
-    z->salts = ns;
-
-    {
-        int *pf = (int *)realloc( z->pieceFirst, (size_t)n * sizeof( int ) );
-        int *pc;
-        if ( !pf ) return 0;
-        z->pieceFirst = pf;
-        pc = (int *)realloc( z->pieceCount, (size_t)n * sizeof( int ) );
-        if ( !pc ) return 0;
-        z->pieceCount = pc;
-    }
-
-    z->cap = n;
-    return 1;
-}
-
-/* Hand back the slack the doubling left over once the scan is done.  A shrink
- * that fails is harmless - the tables just stay as they are. */
-static void RarTrim( RarArchive *z )
-{
-    int       n = z->numEntries ? z->numEntries : 1;
-    RarEntry *ne;
-    long     *nd;
-    uint16_t *nf;
-    uint8_t  *ns;
-
-    if ( n >= z->cap ) return;
-
-    ne = (RarEntry *)realloc( z->entries, (size_t)n * sizeof( RarEntry ) );
-    if ( ne ) z->entries = ne;
-    nd = (long *)realloc( z->dataOffset, (size_t)n * sizeof( long ) );
-    if ( nd ) z->dataOffset = nd;
-    nf = (uint16_t *)realloc( z->headFlags, (size_t)n * sizeof( uint16_t ) );
-    if ( nf ) z->headFlags = nf;
-    ns = (uint8_t *)realloc( z->salts, (size_t)n * RAR_SALT_LEN );
-    if ( ns ) z->salts = ns;
-    if ( ne && nd && nf && ns ) z->cap = n;
-}
-
-/*---- path helpers (shared style with ZIPARC) ----------------------------- */
-static void MakeDirs( const char *path, int includeLast )
-{
-    char  buf[SZ_MAX_NAME * 2];
-    char *p;
-
-    lstrcpyn( buf, path, sizeof( buf ) );
-    p = buf;
-    if ( p[0] && p[1] == ':' ) p += 2;
-    if ( *p == '\\' ) p++;
-
-    for ( ; *p; p++ )
-        if ( *p == '\\' )
-        {
-            *p = '\0';
-            _mkdir( buf );
-            *p = '\\';
-        }
-    if ( includeLast )
-        _mkdir( buf );
-}
-
-/* destDir\name with the name made filesystem-safe (ArcFsName, ARCFILE.C). */
-static void BuildOut( char *dst, int dstSize,
-                      const char *destDir, const char *name, int isDir )
-{
-    char        fsname[SZ_MAX_NAME];
-    const char *s = fsname;
-    int         n = 0;
-
-    ArcFsName( fsname, sizeof( fsname ), name, isDir );
-    if ( destDir && destDir[0] )
-    {
-        while ( destDir[n] && n < dstSize - 2 ) { dst[n] = destDir[n]; n++; }
-        /* '/' counts as a separator too - see BuildPath in SZARC.C. */
-        if ( n > 0 && dst[n-1] != '\\' && dst[n-1] != '/' ) dst[n++] = '\\';
-    }
-    while ( *s && n < dstSize - 1 ) dst[n++] = *s++;
-    dst[n] = '\0';
+    return RarRealloc( &z->entries, n, sizeof( RarEntry ) ) &&
+           RarRealloc( &z->headFlags, n, sizeof( uint16_t ) ) &&
+           RarRealloc( &z->salts, n, RAR_SALT_LEN );
 }
 
 /*---- reading one block header -------------------------------------------- *
@@ -619,13 +400,13 @@ static int RarReadBlock( RarArchive *z, long pos, uint8_t **hdrOut,
     AesCbcState  cbc;
 
     *hdrOut = NULL;
-    if ( VolSeek( z->fp, pos, SEEK_SET ) != 0 ) return RAR_BLK_END;
+    if ( VolSeek( z->c.fp, pos, SEEK_SET ) != 0 ) return RAR_BLK_END;
 
     if ( !z->hdrEncrypted )
     {
         uint8_t base[7];
 
-        if ( VolRead( base, 1, 7, z->fp ) != 7 ) return RAR_BLK_END;
+        if ( VolRead( base, 1, 7, z->c.fp ) != 7 ) return RAR_BLK_END;
         headSize = (uint16_t)Rd16( base + 5 );
         if ( headSize < 7 ) return SZ_ERR_FORMAT;
 
@@ -633,7 +414,7 @@ static int RarReadBlock( RarArchive *z, long pos, uint8_t **hdrOut,
         if ( !hdr ) return SZ_ERR_MEMORY;
         memcpy( hdr, base, 7 );
         if ( headSize > 7 &&
-             VolRead( hdr + 7, 1, (size_t)( headSize - 7 ), z->fp )
+             VolRead( hdr + 7, 1, (size_t)( headSize - 7 ), z->c.fp )
                  != (size_t)( headSize - 7 ) )
         { free( hdr ); return SZ_ERR_READ; }
 
@@ -652,18 +433,18 @@ static int RarReadBlock( RarArchive *z, long pos, uint8_t **hdrOut,
          * means the file is CUT SHORT - and that is true whatever the key is,
          * so it must not later be blamed on the password.  See the verdict at
          * the end of RarOpenPw. */
-        if ( VolRead( salt, 1, RAR_SALT_LEN, z->fp ) != RAR_SALT_LEN )
+        if ( VolRead( salt, 1, RAR_SALT_LEN, z->c.fp ) != RAR_SALT_LEN )
         { z->hdrTrunc = 1; return RAR_BLK_END; }
         if ( !z->hdrKeyValid || memcmp( z->hdrSalt, salt, RAR_SALT_LEN ) != 0 )
         {
-            Rar3DeriveKeys( z->password, salt, z->hdrKey, z->hdrIv );
+            Rar3DeriveKeys( z->c.password, salt, z->hdrKey, z->hdrIv );
             memcpy( z->hdrSalt, salt, RAR_SALT_LEN );
             z->hdrKeyValid = 1;
         }
 
         /* headSize is at offset 5, inside the first cipher block, so a block
          * has to be decrypted before its own length is known. */
-        if ( VolRead( first, 1, 16, z->fp ) != 16 )
+        if ( VolRead( first, 1, 16, z->c.fp ) != 16 )
         { z->hdrTrunc = 1; return RAR_BLK_END; }
         AesCbcInit( &cbc, z->hdrKey, 16, z->hdrIv );
         AesCbcDecrypt( &cbc, first, 16 );
@@ -676,7 +457,7 @@ static int RarReadBlock( RarArchive *z, long pos, uint8_t **hdrOut,
         memcpy( hdr, first, 16 );
         if ( padded > 16 )
         {
-            if ( VolRead( hdr + 16, 1, (size_t)( padded - 16 ), z->fp )
+            if ( VolRead( hdr + 16, 1, (size_t)( padded - 16 ), z->c.fp )
                      != (size_t)( padded - 16 ) )
             { free( hdr ); return SZ_ERR_BADPASS; }
             AesCbcDecrypt( &cbc, hdr + 16, (uint32_t)( padded - 16 ) );
@@ -699,14 +480,6 @@ static int RarReadBlock( RarArchive *z, long pos, uint8_t **hdrOut,
 }
 
 /*---- open + walk the block headers --------------------------------------- */
-/* The next block: "len" bytes on from "body", or the largest long when a
- * long cannot hold that.  That ends the walk, as any place past the volume
- * does; a position that wrapped would go back to a block already read. */
-static long RarNextPos( long body, uint32_t len )
-{
-    if ( len > (uint32_t)( 0x7FFFFFFFL - body ) ) return 0x7FFFFFFFL;
-    return body + (long)len;
-}
 
 int RarOpenPw( const char *path, const char *pw, RarArchive **out )
 {
@@ -721,70 +494,12 @@ int RarOpenPw( const char *path, const char *pw, RarArchive **out )
     z = (RarArchive *)calloc( 1, sizeof( RarArchive ) );
     if ( !z ) return SZ_ERR_MEMORY;
 
-    /* Gather the volume set.  Start from the FIRST volume whatever the user
-     * named - opening part3 of six means the archive, not the fragment - and
-     * take names while the files are there.  A single-volume archive comes out
-     * of this as a set of one and behaves exactly as it always did.
-     *
-     * Note this is name-led, and it has to be: the only way to learn there is
-     * a next volume is the current one saying so, and the name is how you find
-     * it.  The block walk below cross-checks by asking whether the last file
-     * header expected a continuation. */
-    {
-        char  first[VOL_PATH_MAX];
-        char  cur[VOL_PATH_MAX];
-        char  next[VOL_PATH_MAX];
-        char *names[RAR_MAX_VOLUMES];
-        int   n = 0, i;
+    /* The volume set, from whichever volume the user named, and the
+     * password (see RarComOpen). */
+    rc = RarComOpen( &z->c, path, pw );
+    if ( rc != SZ_OK ) { RarClose( z ); return rc; }
 
-        if ( !VolRarFirstName( path, first, sizeof first ) )
-        { RarClose( z ); return SZ_ERR_OPEN; }
-
-        /* If the first volume is not there, fall back to what we were given:
-         * a lone part3.rar is still worth opening and reporting on. */
-        {
-            FILE *probe = fopen( first, "rb" );
-            if ( probe ) fclose( probe );
-            else         lstrcpyn( first, path, sizeof first );
-        }
-
-        lstrcpyn( cur, first, sizeof cur );
-        for ( ;; )
-        {
-            FILE *probe = fopen( cur, "rb" );
-            if ( !probe ) break;
-            fclose( probe );
-
-            names[n] = (char *)malloc( strlen( cur ) + 1 );
-            if ( !names[n] ) { for ( i = 0; i < n; i++ ) free( names[i] );
-                               RarClose( z ); return SZ_ERR_MEMORY; }
-            strcpy( names[n], cur );
-            n++;
-            if ( n >= RAR_MAX_VOLUMES ) break;
-            if ( !VolRarNextName( cur, next, sizeof next ) ) break;
-            lstrcpyn( cur, next, sizeof cur );
-        }
-
-        if ( n == 0 ) { RarClose( z ); return SZ_ERR_OPEN; }
-
-        rc = VolOpenList( (const char *const *)names, n, &z->fp );
-        for ( i = 0; i < n; i++ ) free( names[i] );
-        if ( rc != SZ_OK ) { RarClose( z ); return rc; }
-        z->volumes = n;
-        rc = SZ_OK;
-    }
-
-    /* The password is taken BEFORE the walk, not set on the open archive
-     * afterwards, because with -hp the block chain itself is enciphered and
-     * there is no directory to read without it.  Same reason SzOpenPw takes
-     * one. */
-    if ( pw && pw[0] )
-    {
-        lstrcpyn( z->password, pw, sizeof( z->password ) );
-        z->havePw = 1;
-    }
-
-    if ( VolRead( marker, 1, 7, z->fp ) != 7 )
+    if ( VolRead( marker, 1, 7, z->c.fp ) != 7 )
     { RarClose( z ); return SZ_ERR_SIG; }
 
     /* "Rar!\x1A\x07" then 0x00 = RAR4, 0x01 = RAR5 (not yet supported). */
@@ -793,7 +508,7 @@ int RarOpenPw( const char *path, const char *pw, RarArchive **out )
     if ( marker[6] != 0x00 )
     { RarClose( z ); return SZ_ERR_UNSUPPORTED; }  /* RAR5 */
 
-    z->numEntries = 0;
+    z->c.numEntries = 0;
 
     /* EVERY RAR VOLUME IS A WHOLE LITTLE ARCHIVE - its own marker, its own
      * main header, its own end-of-archive block - so the walk runs once per
@@ -803,10 +518,10 @@ int RarOpenPw( const char *path, const char *pw, RarArchive **out )
      * SPLIT_BEFORE on the later ones is what says "this continues the last
      * one" rather than "here is another file of the same name".  Merging
      * those back into one entry is the whole job here. */
-    for ( vol = 0; vol < z->volumes && rc == SZ_OK; vol++ )
+    for ( vol = 0; vol < z->c.volumes && rc == SZ_OK; vol++ )
     {
-        long volBase = VolVolumeStart( z->fp, vol );
-        long volEnd  = volBase + VolVolumeLen( z->fp, vol );
+        long volBase = VolVolumeStart( z->c.fp, vol );
+        long volEnd  = volBase + VolVolumeLen( z->c.fp, vol );
 
         if ( vol > 0 )
         {
@@ -815,10 +530,10 @@ int RarOpenPw( const char *path, const char *pw, RarArchive **out )
             /* Later volumes repeat the marker.  If one does not, the name
              * matched but the file is not part of this set - stop rather
              * than parse a stranger. */
-            if ( VolSeek( z->fp, volBase, SEEK_SET ) != 0 ||
-                 VolRead( m, 1, 7, z->fp ) != 7 ||
+            if ( VolSeek( z->c.fp, volBase, SEEK_SET ) != 0 ||
+                 VolRead( m, 1, 7, z->c.fp ) != 7 ||
                  memcmp( m, RAR4_SIG, 6 ) != 0 || m[6] != 0x00 )
-            { z->volumes = vol; break; }
+            { z->c.volumes = vol; break; }
         }
 
         pos = volBase + 7;
@@ -880,7 +595,7 @@ int RarOpenPw( const char *path, const char *pw, RarArchive **out )
              * a.r00 - must not swallow it, so a first volume that does not
              * claim to be one of a set is taken alone. */
             if ( vol == 0 && !( flags & MHD_VOLUME ) )
-                z->volumes = 1;
+                z->c.volumes = 1;
 
             /* -hp: everything past this header is enciphered.  Without a
              * password there is nothing to report but "give me one" - the
@@ -889,7 +604,7 @@ int RarOpenPw( const char *path, const char *pw, RarArchive **out )
              * RarReadBlock picks the enciphered layout up from here on. */
             if ( ( flags & MHD_PASSWORD ) && !z->hdrEncrypted )
             {
-                if ( !z->havePw ) { free( hdr ); rc = SZ_ERR_PASSWORD; break; }
+                if ( !z->c.havePw ) { free( hdr ); rc = SZ_ERR_PASSWORD; break; }
                 z->hdrEncrypted = 1;
             }
         }
@@ -927,11 +642,11 @@ int RarOpenPw( const char *path, const char *pw, RarArchive **out )
              * for a 250000-byte file split across six volumes, the last
              * part's CRC is the CRC of all 250000 bytes, not of the 38482 in
              * that volume.) */
-            if ( ( flags & LHD_SPLIT_BEFORE ) && z->numEntries > 0 )
+            if ( ( flags & LHD_SPLIT_BEFORE ) && z->c.numEntries > 0 )
             {
-                int last = z->numEntries - 1;
+                int last = z->c.numEntries - 1;
 
-                if ( !RarAddPiece( z, last, body, packSize ) )
+                if ( !RarComAddPiece( &z->c, last, body, packSize ) )
                 { rc = SZ_ERR_MEMORY; free( hdr ); break; }
                 z->entries[last].packed += packSize;
                 z->entries[last].crc     = Rd32( hdr + 16 );
@@ -942,19 +657,19 @@ int RarOpenPw( const char *path, const char *pw, RarArchive **out )
             }
 
             {
-                int g = RarGrow( z );
+                int g = RarComGrow( &z->c, RarOwnTables, z );
                 if ( g <= 0 )
                 {
                     free( hdr );
                     rc = ( g < 0 )
-                       ? ArcCheckEntryCount( (uint32_t)z->numEntries + 1 )
+                       ? ArcCheckEntryCount( (uint32_t)z->c.numEntries + 1 )
                        : SZ_ERR_MEMORY;
                     break;
                 }
             }
 
             {
-                RarEntry *e = &z->entries[z->numEntries];
+                RarEntry *e = &z->entries[z->c.numEntries];
                 const uint8_t *np = hdr + nameOff;
                 unsigned j; int k = 0, last;
 
@@ -986,11 +701,11 @@ int RarOpenPw( const char *path, const char *pw, RarArchive **out )
                  * be encrypted WITHOUT one, and that variant is not supported
                  * here - better to leave the salt zeroed and let the entry
                  * report itself unsupported than to read whatever follows. */
-                memset( z->salts + (size_t)z->numEntries * RAR_SALT_LEN,
+                memset( z->salts + (size_t)z->c.numEntries * RAR_SALT_LEN,
                         0, RAR_SALT_LEN );
                 if ( ( flags & LHD_SALT ) &&
                      nameOff + (int)nameSize + RAR_SALT_LEN <= (int)headSize )
-                    memcpy( z->salts + (size_t)z->numEntries * RAR_SALT_LEN,
+                    memcpy( z->salts + (size_t)z->c.numEntries * RAR_SALT_LEN,
                             hdr + nameOff + nameSize, RAR_SALT_LEN );
 
                 /* Where the DATA starts, which under -hp is not pos+headSize:
@@ -998,15 +713,15 @@ int RarOpenPw( const char *path, const char *pw, RarArchive **out )
                  * is padded out to a cipher block.  RarReadBlock worked it
                  * out; taking it from there is what keeps that arithmetic in
                  * one place. */
-                z->dataOffset[z->numEntries] = body;
-                z->headFlags[z->numEntries]  = flags;
+                z->c.dataOffset[z->c.numEntries] = body;
+                z->headFlags[z->c.numEntries]  = flags;
 
-                z->pieceCount[z->numEntries] = 0;
-                z->pieceFirst[z->numEntries] = 0;
-                if ( !RarAddPiece( z, z->numEntries, body, packSize ) )
+                z->c.pieceCount[z->c.numEntries] = 0;
+                z->c.pieceFirst[z->c.numEntries] = 0;
+                if ( !RarComAddPiece( &z->c, z->c.numEntries, body, packSize ) )
                 { rc = SZ_ERR_MEMORY; free( hdr ); break; }
 
-                z->numEntries++;
+                z->c.numEntries++;
             }
 
             pos = RarNextPos( body, packSize );
@@ -1038,9 +753,9 @@ int RarOpenPw( const char *path, const char *pw, RarArchive **out )
      * that volume carried, and test and extract both reported success while
      * writing a third of a file.  Nothing anywhere said the archive was cut
      * short.  A missing volume has to be its own answer. */
-    if ( rc == SZ_OK && z->numEntries > 0 &&
-         ( z->headFlags[z->numEntries - 1] & LHD_SPLIT_AFTER ) )
-        z->volIncomplete = 1;
+    if ( rc == SZ_OK && z->c.numEntries > 0 &&
+         ( z->headFlags[z->c.numEntries - 1] & LHD_SPLIT_AFTER ) )
+        z->c.volIncomplete = 1;
 
     /* THE EMPTY-ARCHIVE TRAP.  Nothing above fails loudly when no block can be
      * read at all: the walk simply ends, which is also how a well-formed
@@ -1062,7 +777,7 @@ int RarOpenPw( const char *path, const char *pw, RarArchive **out )
      * missing" alongside it, but there is not: a listing is just a listing, and
      * one that silently stops short of the archive's real contents is the
      * misreport this whole change exists to remove. */
-    if ( rc == SZ_OK && z->volIncomplete )
+    if ( rc == SZ_OK && z->c.volIncomplete )
         rc = SZ_ERR_VOLUME;
 
     if ( rc != SZ_OK ) { RarClose( z ); return rc; }
@@ -1073,37 +788,32 @@ int RarOpenPw( const char *path, const char *pw, RarArchive **out )
      * pay 262144 rounds of SHA-1 over again for a key already in hand.  If an
      * entry ever carries a different salt, RarEnsureKey notices and re-derives
      * - the cache is keyed by salt, so seeding it cannot make it wrong. */
-    if ( z->hdrEncrypted && z->hdrKeyValid && !z->keyValid )
+    if ( z->hdrEncrypted && z->hdrKeyValid && !z->c.keyValid )
     {
         memcpy( z->key, z->hdrKey, 16 );
         memcpy( z->iv,  z->hdrIv,  16 );
         memcpy( z->cachedSalt, z->hdrSalt, RAR_SALT_LEN );
-        z->keyValid = 1;
+        z->c.keyValid = 1;
     }
 
-    RarTrim( z );
+    RarComTrim( &z->c, RarOwnTables, z );
     *out = z;
     return SZ_OK;
 }
 
-int RarOpen( const char *path, RarArchive **out )
-{
-    return RarOpenPw( path, NULL, out );
-}
-
 int RarNumEntries( RarArchive *r )
 {
-    return r ? r->numEntries : 0;
+    return r ? r->c.numEntries : 0;
 }
 
 int RarVolumeCount( RarArchive *r )
 {
-    return ( r && r->volumes > 0 ) ? r->volumes : 1;
+    return ( r && r->c.volumes > 0 ) ? r->c.volumes : 1;
 }
 
 const RarEntry *RarGetEntry( RarArchive *r, int index )
 {
-    if ( !r || index < 0 || index >= r->numEntries ) return NULL;
+    if ( !r || index < 0 || index >= r->c.numEntries ) return NULL;
     return &r->entries[index];
 }
 
@@ -1126,13 +836,13 @@ static int RarEnsureKey( RarArchive *z, int idx )
 {
     const uint8_t *salt = z->salts + (size_t)idx * RAR_SALT_LEN;
 
-    if ( !z->havePw ) return SZ_ERR_PASSWORD;
+    if ( !z->c.havePw ) return SZ_ERR_PASSWORD;
 
-    if ( !z->keyValid || memcmp( z->cachedSalt, salt, RAR_SALT_LEN ) != 0 )
+    if ( !z->c.keyValid || memcmp( z->cachedSalt, salt, RAR_SALT_LEN ) != 0 )
     {
-        Rar3DeriveKeys( z->password, salt, z->key, z->iv );
+        Rar3DeriveKeys( z->c.password, salt, z->key, z->iv );
         memcpy( z->cachedSalt, salt, RAR_SALT_LEN );
-        z->keyValid = 1;
+        z->c.keyValid = 1;
     }
     return SZ_OK;
 }
@@ -1166,35 +876,45 @@ static int RarEntrySupportedCrypt( RarArchive *z, int idx )
 
 void RarSetPassword( RarArchive *r, const char *pw )
 {
-    if ( !r ) return;
-
-    /* Any change invalidates the cached key, clearing included - a key derived
-     * from a password the user has retracted must not outlive it. */
-    r->keyValid = 0;
-
-    if ( !pw || !pw[0] )
-    {
-        r->password[0] = '\0';
-        r->havePw      = 0;
-        return;
-    }
-    lstrcpyn( r->password, pw, sizeof( r->password ) );
-    r->havePw = 1;
-}
-
-int RarEntryEncrypted( RarArchive *r, int index )
-{
-    if ( !r || index < 0 || index >= r->numEntries ) return 0;
-    return ( r->headFlags[index] & LHD_PASSWORD ) ? 1 : 0;
+    if ( r ) RarComSetPassword( &r->c, pw );
 }
 
 int RarNeedsPassword( RarArchive *r )
 {
     int i;
     if ( !r ) return 0;
-    for ( i = 0; i < r->numEntries; i++ )
+    for ( i = 0; i < r->c.numEntries; i++ )
         if ( r->headFlags[i] & LHD_PASSWORD ) return 1;
     return 0;
+}
+
+/*---- non-solid output ------------------------------------------------------ *
+ * A compressed non-solid member is decoded straight into its file through the
+ * decoder's window, so only its PACKED bytes are held whole and the unpacked
+ * size no longer has to fit in memory.  The sink keeps the CRC and a count of
+ * the bytes, and goes on taking bytes after a write fails: the decode and the
+ * CRC still run to the end, so the verdicts keep the order they had when the
+ * member was decoded into a buffer first - bad data, then a wrong password or
+ * a CRC error, and a write error only after those.
+ *-------------------------------------------------------------------------- */
+typedef struct {
+    FILE     *out;               /* NULL: testing, or the file did not open */
+    uint32_t  crc;
+    uint32_t  got;               /* bytes handed over so far                */
+    int       writeFailed;
+} RarFileSink;
+
+static int RarFileWrite( void *user, const uint8_t *data, uint32_t len )
+{
+    RarFileSink *sink = (RarFileSink *)user;
+
+    sink->crc  = Crc32Update( sink->crc, data, len );
+    sink->got += len;
+    if ( sink->out && !sink->writeFailed && fwrite( data, 1, len, sink->out ) != len )
+    {
+        sink->writeFailed = 1;
+    }
+    return SZ_OK;
 }
 
 /*---- extract one entry by index ------------------------------------------ */
@@ -1211,7 +931,7 @@ static int RarExtractIndex( RarArchive *z, int idx, const char *destDir )
     /* destDir == NULL means "test only": decode + CRC-check but write nothing. */
     if ( destDir )
     {
-        BuildOut( outPath, sizeof( outPath ), destDir, e->name, e->isDir );
+        ArcBuildOut( outPath, sizeof( outPath ), destDir, e->name, e->isDir );
         /* Nothing to create, or skipped/cancelled at the 8.3 prompt - see
          * ArcNameVerdict in ARCDEFS.H. */
         if ( ArcNameVerdict() == ARC_NAME_ABORT ) return SZ_ERR_CANCEL;
@@ -1222,7 +942,7 @@ static int RarExtractIndex( RarArchive *z, int idx, const char *destDir )
     {
         if ( destDir && !ArcFlattenPaths() )
         {
-            MakeDirs( outPath, 1 );
+            ArcMakeDirs( outPath, 1 );
             if ( e->dosAttr ) SetFileDosAttr( outPath, e->attrib, 1 );
         }
         return SZ_OK;
@@ -1240,8 +960,8 @@ static int RarExtractIndex( RarArchive *z, int idx, const char *destDir )
         rc = SZ_OK;
     }
 
-    RarDataInit( &dr, z, idx );
-    if ( destDir ) MakeDirs( outPath, 0 );
+    RarDataInit( &dr, &z->c, idx );
+    if ( destDir ) ArcMakeDirs( outPath, 0 );
 
     if ( e->methodCode == RAR_METHOD_STORE )
     {
@@ -1270,24 +990,26 @@ static int RarExtractIndex( RarArchive *z, int idx, const char *destDir )
             left   -= use;
             remain -= toRead;
         }
-        if ( out ) fclose( out );
+        if ( out && fclose( out ) != 0 && rc == SZ_OK ) rc = SZ_ERR_WRITE;
         if ( rc == SZ_OK && Crc32Done( crc ) != e->crc )
             rc = encrypted ? SZ_ERR_BADPASS : SZ_ERR_CRC;
     }
     else                                           /* compressed */
     {
-        uint8_t *packBuf, *outBuf;
+        uint8_t     *packBuf;
+        RarFileSink  sink;
+        int          openFailed;
 
         if ( z->headFlags[idx] & LHD_SOLID )
             return SZ_ERR_UNSUPPORTED;             /* needs cross-file window */
         if ( e->unpVer < 20 )
             return SZ_ERR_UNSUPPORTED;             /* RAR 1.x (v1)            */
-        /* Non-solid RAR decodes to a buffer, so this entry has to fit in RAM
-         * whole (unlike the 7z folder path, which streams).  NORAM rather
-         * than TOOBIG: the cap is a measured memory budget, so this is a
-         * shortage of RAM and not a configured limit (see SzDecodeFolder). */
-        if ( e->packed > SZ_MAX_BUFFER_SIZE || e->size > SZ_MAX_BUFFER_SIZE )
-            return SZ_ERR_NORAM;
+        /* The packed bytes are held whole; the output streams to the file
+         * (see RarFileSink), so only the packed size has to fit in RAM.
+         * NORAM rather than TOOBIG: the cap is a measured memory budget, so
+         * this is a shortage of RAM and not a configured limit (see
+         * SzDecodeFolder). */
+        if ( e->packed > SZ_MAX_BUFFER_SIZE ) return SZ_ERR_NORAM;
 
         packBuf = (uint8_t *)malloc( e->packed ? e->packed : 1 );
         if ( !packBuf ) return SZ_ERR_MEMORY;
@@ -1299,34 +1021,36 @@ static int RarExtractIndex( RarArchive *z, int idx, const char *destDir )
          * exactly like an ordinary one. */
         if ( encrypted ) AesCbcDecrypt( &cbc, packBuf, e->packed & ~15UL );
 
-        outBuf = (uint8_t *)malloc( e->size ? e->size : 1 );
-        if ( !outBuf ) { free( packBuf ); return SZ_ERR_MEMORY; }
+        /* The file is opened before the decode now.  A file that will not
+         * open is still reported only once the decode and the CRC have
+         * passed, with nothing removed; a member that fails with its file
+         * open is removed below.  Both as before. */
+        sink.out         = destDir ? fopen( outPath, "wb" ) : NULL;
+        sink.crc         = Crc32Init();
+        sink.got         = 0;
+        sink.writeFailed = 0;
+        openFailed       = ( destDir && !sink.out );
 
-        rc = ( e->unpVer >= 29 )
-             ? Rar3DecodeSized( packBuf, e->packed, outBuf, e->size,
-                                RarWinSize( z->headFlags[idx] ) )  /* RAR3 v3 */
-             : Rar2DecodeSized( packBuf, e->packed, outBuf, e->size,
-                                RarWinSize( z->headFlags[idx] ) ); /* RAR2 v2 */
+        rc = RarDecodeTo( e->unpVer >= 29, packBuf, e->packed, e->size,
+                          RarWinSize( z->headFlags[idx] ), RarFileWrite, &sink );
         free( packBuf );
+        /* The last bytes can still be in the stream's buffer, so a full disk
+         * may show only in fclose's answer. */
+        if ( sink.out && fclose( sink.out ) != 0 ) sink.writeFailed = 1;
 
         /* A wrong password makes the packed stream noise, so the decoder is
          * as likely to bail out as to produce wrong bytes - either way the
          * honest report is BADPASS and not a corrupt archive.  Only for the
          * failures a wrong key can actually cause, though: see
-         * RarCouldBeBadPassword. */
-        if ( encrypted && RarCouldBeBadPassword( rc ) )
-            rc = SZ_ERR_BADPASS;
-        if ( rc == SZ_OK && Crc32Calc( outBuf, e->size ) != e->crc )
-            rc = encrypted ? SZ_ERR_BADPASS : SZ_ERR_CRC;
-        if ( rc == SZ_OK && destDir )
+         * RarCouldBeBadPassword.  Fewer bytes than the header gives fail
+         * the CRC as well, as the buffer this replaced was checked whole. */
+        if ( encrypted && RarCouldBeBadPassword( rc ) ) rc = SZ_ERR_BADPASS;
+        if ( rc == SZ_OK && ( sink.got != e->size || Crc32Done( sink.crc ) != e->crc ) )
         {
-            out = fopen( outPath, "wb" );
-            if ( !out ) { free( outBuf ); return SZ_ERR_WRITE; }
-            if ( e->size && fwrite( outBuf, 1, e->size, out ) != e->size )
-                rc = SZ_ERR_WRITE;
-            fclose( out );
+            rc = encrypted ? SZ_ERR_BADPASS : SZ_ERR_CRC;
         }
-        free( outBuf );
+        if ( rc == SZ_OK && openFailed ) return SZ_ERR_WRITE;
+        if ( rc == SZ_OK && sink.writeFailed ) rc = SZ_ERR_WRITE;
     }
 
     if ( rc == SZ_OK )
@@ -1346,8 +1070,8 @@ static int RarExtractIndex( RarArchive *z, int idx, const char *destDir )
  * In a solid archive every file shares one continuous LZ window, so a file
  * can't be decoded without the ones before it.  We decode the data-bearing
  * files in archive order through one persistent RAR2 context whose bounded
- * ring window supplies match look-back, streaming each output byte through a
- * sink that writes to the current file and rolls over at file boundaries.
+ * ring window supplies match look-back, streaming the output through a sink
+ * that writes to the current file and rolls over at file boundaries.
  * Memory stays flat (window + small buffers) regardless of archive size.
  *-------------------------------------------------------------------------- */
 typedef struct {
@@ -1363,31 +1087,20 @@ typedef struct {
     uint32_t    fileCrc;
     FILE       *out;
     char        outPath[SZ_MAX_NAME * 4];
-    uint8_t     buf[8192];
-    uint32_t    bufLen;
     int         rc;
 } SolidSink;
-
-static void SolidFlush( SolidSink *s )
-{
-    if ( s->bufLen )
-    {
-        if ( s->curReq )
-            s->fileCrc = Crc32Update( s->fileCrc, s->buf, s->bufLen );
-        if ( s->out && fwrite( s->buf, 1, s->bufLen, s->out ) != s->bufLen )
-            s->rc = SZ_ERR_WRITE;
-        s->bufLen = 0;
-    }
-}
 
 static void SolidFinishFile( SolidSink *s )
 {
     int wrote;
 
     if ( s->curIdx < 0 ) return;
-    SolidFlush( s );
     wrote = ( s->out != NULL );
-    if ( s->out ) { fclose( s->out ); s->out = NULL; }
+    if ( s->out )
+    {
+        if ( fclose( s->out ) != 0 && s->rc == SZ_OK ) s->rc = SZ_ERR_WRITE;
+        s->out = NULL;
+    }
     if ( s->rc == SZ_OK && s->curReq )
     {
         RarEntry *e = &s->z->entries[s->curIdx];
@@ -1415,7 +1128,7 @@ static void SolidOpenNext( SolidSink *s )
 {
     RarArchive *z = s->z;
     int i;
-    for ( i = s->scanNext; i < z->numEntries; i++ )
+    for ( i = s->scanNext; i < z->c.numEntries; i++ )
         if ( !z->entries[i].isDir && z->entries[i].size > 0 )
         {
             RarEntry *e = &z->entries[i];
@@ -1424,12 +1137,11 @@ static void SolidOpenNext( SolidSink *s )
             s->curReq        = s->req[i];
             s->fileRemaining = e->size;
             s->fileCrc       = Crc32Init();
-            s->bufLen        = 0;
             s->out           = NULL;
             if ( s->curReq && s->destDir )    /* NULL destDir = test only */
             {
-                BuildOut( s->outPath, sizeof( s->outPath ),
-                          s->destDir, e->name, e->isDir );
+                ArcBuildOut( s->outPath, sizeof( s->outPath ),
+                             s->destDir, e->name, e->isDir );
                 /* Declined overwrite: demote to "not requested" - the chain
                  * still decodes through it, but nothing is written, CRC-
                  * checked, or timestamped, and the kept file is never
@@ -1448,11 +1160,11 @@ static void SolidOpenNext( SolidSink *s )
             {
                 if ( s->destDir )
                 {
-                    MakeDirs( s->outPath, 0 );
+                    ArcMakeDirs( s->outPath, 0 );
                     s->out = fopen( s->outPath, "wb" );
                     if ( !s->out ) { s->rc = SZ_ERR_WRITE; return; }
                 }
-                if ( s->prog && !s->prog( s->user, i, z->numEntries, e->name ) )
+                if ( s->prog && !s->prog( s->user, i, z->c.numEntries, e->name ) )
                     s->rc = SZ_ERR_CANCEL;
             }
             return;
@@ -1460,21 +1172,31 @@ static void SolidOpenNext( SolidSink *s )
     s->rc = SZ_ERR_DATA;             /* data left but no chain file to hold it */
 }
 
-static int SolidEmit( void *user, uint8_t b )
+/* The decoder's output, a span at a time, cut where one chain file ends and
+ * the next begins. */
+static int SolidWrite( void *user, const uint8_t *data, uint32_t len )
 {
     SolidSink *s = (SolidSink *)user;
-    if ( s->rc != SZ_OK ) return s->rc;
-    if ( s->fileRemaining == 0 )
+
+    while ( len > 0 && s->rc == SZ_OK )
     {
-        SolidFinishFile( s );
-        if ( s->rc != SZ_OK ) return s->rc;
-        SolidOpenNext( s );
-        if ( s->rc != SZ_OK ) return s->rc;
+        uint32_t take;
+
+        if ( s->fileRemaining == 0 )
+        {
+            SolidFinishFile( s );
+            if ( s->rc != SZ_OK ) break;
+            SolidOpenNext( s );
+            if ( s->rc != SZ_OK ) break;
+        }
+        take = ( len < s->fileRemaining ) ? len : s->fileRemaining;
+        if ( s->curReq ) s->fileCrc = Crc32Update( s->fileCrc, data, take );
+        if ( s->out && fwrite( data, 1, take, s->out ) != take )
+            s->rc = SZ_ERR_WRITE;
+        s->fileRemaining -= take;
+        data             += take;
+        len              -= take;
     }
-    s->buf[s->bufLen++] = b;
-    s->fileRemaining--;
-    if ( s->bufLen == sizeof( s->buf ) )
-        SolidFlush( s );
     return s->rc;
 }
 
@@ -1490,31 +1212,31 @@ static int SolidExtract( RarArchive *z, const int *indices, int count,
     int         i, k, lastReqChain = -1, useV3 = 0, rc = SZ_OK;
     int         needTables = 1;      /* v2 only - v3 asks Rar3NeedTables */
 
-    req = (char *)calloc( z->numEntries ? z->numEntries : 1, 1 );
+    req = (char *)calloc( z->c.numEntries ? z->c.numEntries : 1, 1 );
     if ( !req ) return SZ_ERR_MEMORY;
     if ( indices )
     {
         for ( k = 0; k < count; k++ )
-            if ( indices[k] >= 0 && indices[k] < z->numEntries )
+            if ( indices[k] >= 0 && indices[k] < z->c.numEntries )
                 req[indices[k]] = 1;
     }
     else
-        for ( i = 0; i < z->numEntries; i++ ) req[i] = 1;
+        for ( i = 0; i < z->c.numEntries; i++ ) req[i] = 1;
 
     if ( destDir && !ArcFlattenPaths() )      /* NULL destDir = test only */
-        for ( i = 0; i < z->numEntries; i++ ) /* requested directories */
+        for ( i = 0; i < z->c.numEntries; i++ ) /* requested directories */
             if ( req[i] && z->entries[i].isDir && z->entries[i].name[0] )
             {
                 char outPath[SZ_MAX_NAME * 4];
-                BuildOut( outPath, sizeof( outPath ), destDir, z->entries[i].name,
-                          z->entries[i].isDir );
+                ArcBuildOut( outPath, sizeof( outPath ), destDir, z->entries[i].name,
+                             z->entries[i].isDir );
                 if ( ArcNameVerdict() != ARC_NAME_OK ) continue;
-                MakeDirs( outPath, 1 );
+                ArcMakeDirs( outPath, 1 );
                 if ( z->entries[i].dosAttr )
                     SetFileDosAttr( outPath, z->entries[i].attrib, 1 );
             }
 
-    for ( i = 0; i < z->numEntries; i++ )
+    for ( i = 0; i < z->c.numEntries; i++ )
         if ( req[i] && !z->entries[i].isDir && z->entries[i].size > 0 )
             lastReqChain = i;
 
@@ -1546,7 +1268,7 @@ static int SolidExtract( RarArchive *z, const int *indices, int count,
         sink.prog = prog; sink.user = user;
         sink.scanNext = 0; sink.curIdx = -1; sink.curReq = 0;
         sink.fileRemaining = 0; sink.fileCrc = 0;
-        sink.out = NULL; sink.bufLen = 0; sink.rc = SZ_OK;
+        sink.out = NULL; sink.rc = SZ_OK;
 
         for ( i = 0; i <= lastReqChain && rc == SZ_OK; i++ )
         {
@@ -1573,7 +1295,7 @@ static int SolidExtract( RarArchive *z, const int *indices, int count,
             }
             {
                 RarDataReader sdr;
-                RarDataInit( &sdr, z, i );
+                RarDataInit( &sdr, &z->c, i );
                 if ( !RarDataRead( &sdr, packBuf, e->packed ) )
                 { rc = SZ_ERR_READ; break; }
             }
@@ -1590,15 +1312,22 @@ static int SolidExtract( RarArchive *z, const int *indices, int count,
 
             cum += e->size;
             if ( e->methodCode == RAR_METHOD_STORE )
+            {
+                /* An encrypted STORED member is padded to 16 on disk, as in
+                 * the non-solid path: only e->size bytes are the file, and
+                 * the padding must not reach the next member of the chain. */
+                uint32_t use = ( e->packed < e->size ) ? e->packed : e->size;
+
                 rc = useV3
-                     ? Rar3Feed( ctx3, SolidEmit, &sink, packBuf, e->packed )
-                     : Rar2Feed( ctx2, SolidEmit, &sink, packBuf, e->packed );
+                     ? Rar3Feed( ctx3, SolidWrite, &sink, packBuf, use )
+                     : Rar2Feed( ctx2, SolidWrite, &sink, packBuf, use );
+            }
             else if ( useV3 )
             {
                 Rar3SetInput( ctx3, packBuf, e->packed );
                 if ( Rar3NeedTables( ctx3 ) )
                 { rc = Rar3ReadTables( ctx3 ); if ( rc ) break; }
-                rc = Rar3Decode2( ctx3, SolidEmit, &sink, cum );
+                rc = Rar3Decode2( ctx3, SolidWrite, &sink, cum );
                 /* Read the trailer that closes this member BEFORE its
                  * buffer goes away: it carries the only statement in the
                  * archive about whether the next member brings its own
@@ -1616,7 +1345,7 @@ static int SolidExtract( RarArchive *z, const int *indices, int count,
                 Rar2SetInput( ctx2, packBuf, e->packed );
                 if ( needTables )
                 { rc = Rar2ReadTables( ctx2 ); needTables = 0; if ( rc ) break; }
-                rc = Rar2Decode2( ctx2, SolidEmit, &sink, cum );
+                rc = Rar2Decode2( ctx2, SolidWrite, &sink, cum );
             }
 
             /* A wrong password leaves the decoder reading noise, so it gives
@@ -1650,17 +1379,17 @@ static int SolidExtract( RarArchive *z, const int *indices, int count,
     }
 
     if ( destDir )                            /* NULL destDir = test only */
-        for ( i = 0; i < z->numEntries; i++ ) /* requested empty files */
+        for ( i = 0; i < z->c.numEntries; i++ ) /* requested empty files */
             if ( req[i] && !z->entries[i].isDir && z->entries[i].size == 0
                  && z->entries[i].name[0] )
             {
                 char  outPath[SZ_MAX_NAME * 4];
                 FILE *out;
-                BuildOut( outPath, sizeof( outPath ), destDir, z->entries[i].name,
-                          z->entries[i].isDir );
+                ArcBuildOut( outPath, sizeof( outPath ), destDir, z->entries[i].name,
+                             z->entries[i].isDir );
                 if ( ArcNameVerdict() != ARC_NAME_OK ) continue;
                 if ( !ArcWantWrite( outPath ) ) continue;
-                MakeDirs( outPath, 0 );
+                ArcMakeDirs( outPath, 0 );
                 out = fopen( outPath, "wb" );
                 if ( !out ) continue;
                 fclose( out );
@@ -1677,19 +1406,8 @@ static int SolidExtract( RarArchive *z, const int *indices, int count,
 int RarExtractAll( RarArchive *r, const char *destDir,
                    SzProgress prog, void *user )
 {
-    int i, rc;
-    if ( !r ) return SZ_ERR_FORMAT;
-    if ( r->solid )
-        return SolidExtract( r, NULL, 0, destDir, prog, user );
-    for ( i = 0; i < r->numEntries; i++ )
-    {
-        if ( !r->entries[i].name[0] ) continue;
-        if ( prog && !prog( user, i, r->numEntries, r->entries[i].name ) )
-            return SZ_ERR_CANCEL;
-        rc = RarExtractIndex( r, i, destDir );
-        if ( rc ) return rc;
-    }
-    return SZ_OK;
+    return RarExtractItems( r, NULL, r ? r->c.numEntries : 0, destDir, prog,
+                            user );
 }
 
 int RarExtractItems( RarArchive *r, const int *indices, int count,
@@ -1701,10 +1419,10 @@ int RarExtractItems( RarArchive *r, const int *indices, int count,
         return SolidExtract( r, indices, count, destDir, prog, user );
     for ( k = 0; k < count; k++ )
     {
-        idx = indices[k];
-        if ( idx < 0 || idx >= r->numEntries ) continue;
+        idx = indices ? indices[k] : k;          /* NULL: every entry */
+        if ( idx < 0 || idx >= r->c.numEntries ) continue;
         if ( !r->entries[idx].name[0] ) continue;
-        if ( prog && !prog( user, idx, r->numEntries, r->entries[idx].name ) )
+        if ( prog && !prog( user, idx, r->c.numEntries, r->entries[idx].name ) )
             return SZ_ERR_CANCEL;
         rc = RarExtractIndex( r, idx, destDir );
         if ( rc ) return rc;
@@ -1716,12 +1434,8 @@ void RarClose( RarArchive *r )
 {
     if ( r )
     {
-        if ( r->fp )         VolClose( r->fp );
+        RarComFree( &r->c );
         if ( r->entries )    free( r->entries );
-        if ( r->dataOffset ) free( r->dataOffset );
-        if ( r->pieces )     free( r->pieces );
-        if ( r->pieceFirst ) free( r->pieceFirst );
-        if ( r->pieceCount ) free( r->pieceCount );
         if ( r->headFlags )  free( r->headFlags );
         if ( r->salts )      free( r->salts );
         if ( r->comment )    free( r->comment );
@@ -1784,71 +1498,6 @@ void RarClose( RarArchive *r )
 #define MHD_ENCRYPTVER  0x0200   /* an EncryptVer byte ends the main header */
 
 #define RAR_MAIN_FIXED  13       /* main header without EncryptVer          */
-#define RAR_DEL_BUF     32768U   /* copy buffer                             */
-#define RAR_DEL_STEP    65536UL  /* progress every this many bytes copied   */
-
-typedef struct {
-    RarArchive     *z;
-    const uint8_t  *del;
-    FILE           *out;          /* NULL while deciding                    */
-    ArcCompProgress prog;
-    void           *user;
-    uint8_t        *buf;
-    long            fileLen;
-    int             keptN;        /* entries to write, from the first pass  */
-    int             kept;         /* entries met so far that stay           */
-    uint32_t        total;        /* bytes to write, from the first pass    */
-    uint32_t        done;         /* bytes written                          */
-    uint32_t        nextTick;
-    const char     *name;         /* entry being copied, for the progress   */
-} RarDel;
-
-static char g_rarDelWhy[400];
-
-static int RarDelTick( RarDel *d )
-{
-    if ( !d->out || !d->prog ) return SZ_OK;
-    if ( !d->prog( d->user, d->kept > 0 ? d->kept - 1 : 0, d->keptN,
-                   d->name ? d->name : "", d->done >> 10, d->total >> 10 ) )
-        return SZ_ERR_CANCEL;
-    return SZ_OK;
-}
-
-/* Bytes from memory to the new archive (or only counted, while deciding). */
-static int RarDelPut( RarDel *d, const uint8_t *src, uint32_t len )
-{
-    if ( !d->out ) { d->total += len; return SZ_OK; }
-    if ( fwrite( src, 1, (size_t)len, d->out ) != (size_t)len )
-        return SZ_ERR_WRITE;
-    d->done += len;
-    return SZ_OK;
-}
-
-/* Bytes [from, from + len) of the old archive to the new one, unchanged. */
-static int RarDelCopy( RarDel *d, long from, long len )
-{
-    if ( !d->out ) { d->total += (uint32_t)len; return SZ_OK; }
-    if ( VolSeek( d->z->fp, from, SEEK_SET ) != 0 ) return SZ_ERR_READ;
-
-    while ( len > 0 )
-    {
-        uint32_t take = ( len > (long)RAR_DEL_BUF ) ? RAR_DEL_BUF : (uint32_t)len;
-
-        if ( VolRead( d->buf, 1, take, d->z->fp ) != take ) return SZ_ERR_READ;
-        if ( fwrite( d->buf, 1, (size_t)take, d->out ) != (size_t)take )
-            return SZ_ERR_WRITE;
-        len     -= (long)take;
-        d->done += take;
-        if ( d->done >= d->nextTick )
-        {
-            int rc = RarDelTick( d );
-            if ( rc != SZ_OK ) return rc;
-            d->nextTick = d->done + RAR_DEL_STEP;
-        }
-    }
-    return SZ_OK;
-}
-
 /* The main header with the recovery-record and authenticity bits cleared and
  * its CRC made good, or copied as it is when neither bit is set.
  *
@@ -1905,7 +1554,7 @@ static int RarSubIs( const uint8_t *hdr, uint16_t headSize, uint16_t flags,
 /* One pass over the block chain.  d->out NULL decides; otherwise copies. */
 static int RarDelWalk( RarDel *d, const char **why )
 {
-    RarArchive *z      = d->z;
+    RarArchive *z      = (RarArchive *)d->arc;
     int         wasEnc = z->hdrEncrypted;
     long        pos    = 7;
     int         entry  = 0;
@@ -1947,9 +1596,7 @@ static int RarDelWalk( RarDel *d, const char **why )
                  ( headSize < 40 || Rd32( hdr + 32 ) != 0 ) )
             {
                 free( hdr );
-                *why = "This archive holds a file of 4 GB or more, which is "
-                       "too large to copy.";
-                rc = SZ_ERR_UNSUPPORTED;
+                rc = RarDelTooBig( why );
                 break;
             }
         }
@@ -1978,7 +1625,7 @@ static int RarDelWalk( RarDel *d, const char **why )
             /* The reader made an entry of every file header in a single
              * volume, in order, so the two must line up.  If one does not,
              * the archive is not the one that was listed. */
-            if ( entry >= z->numEntries || z->dataOffset[entry] != body )
+            if ( entry >= z->c.numEntries || z->c.dataOffset[entry] != body )
             { free( hdr ); rc = SZ_ERR_FORMAT; break; }
 
             e       = &z->entries[entry];
@@ -1992,14 +1639,8 @@ static int RarDelWalk( RarDel *d, const char **why )
             }
             else if ( hasData && ( flags & LHD_SOLID ) && broken )
             {
-                sprintf( g_rarDelWhy,
-                         "This is a solid archive, and \"%.100s\" is unpacked "
-                         "using files that are selected for deleting.  Select "
-                         "\"%.100s\" and the files after that file as well, or "
-                         "keep the earlier files.", e->name, e->name );
-                *why = g_rarDelWhy;
+                rc = RarDelSolid( why, e->name );
                 free( hdr );
-                rc = SZ_ERR_UNSUPPORTED;
                 break;
             }
 
@@ -2033,7 +1674,7 @@ static int RarDelWalk( RarDel *d, const char **why )
     }
 
     z->hdrEncrypted = wasEnc;
-    if ( rc == SZ_OK && entry != z->numEntries ) rc = SZ_ERR_FORMAT;
+    if ( rc == SZ_OK && entry != z->c.numEntries ) rc = SZ_ERR_FORMAT;
     if ( rc == SZ_OK && !d->out ) d->keptN = d->kept;
     return rc;
 }
@@ -2041,41 +1682,8 @@ static int RarDelWalk( RarDel *d, const char **why )
 int RarDeleteWrite( RarArchive *r, const uint8_t *del, FILE *out,
                     ArcCompProgress prog, void *user, const char **why )
 {
-    RarDel d;
-    int    rc;
-
     if ( !r ) return SZ_ERR_FORMAT;
-
-    if ( r->mainFlags & MHD_LOCK )
-    {
-        *why = "WinRAR has locked this archive, and a locked archive cannot "
-               "be changed.";
-        return SZ_ERR_UNSUPPORTED;
-    }
-    if ( r->volumes != 1 || ( r->mainFlags & MHD_VOLUME ) )
-    {
-        *why = "This archive is one volume of a set.  Files cannot be "
-               "deleted from a multi-volume archive.";
-        return SZ_ERR_UNSUPPORTED;
-    }
-    if ( !del ) return SZ_OK;
-
-    memset( &d, 0, sizeof( d ) );
-    d.z       = r;
-    d.del     = del;
-    d.fileLen = VolVolumeLen( r->fp, 0 );
-
-    rc = RarDelWalk( &d, why );
-    if ( rc != SZ_OK || !out ) return rc;
-
-    d.buf = (uint8_t *)malloc( RAR_DEL_BUF );
-    if ( !d.buf ) return SZ_ERR_MEMORY;
-    d.out      = out;
-    d.prog     = prog;
-    d.user     = user;
-    d.nextTick = RAR_DEL_STEP;
-    rc = RarDelWalk( &d, why );
-    if ( rc == SZ_OK ) rc = RarDelTick( &d );            /* the bar at 100% */
-    free( d.buf );
-    return rc;
+    return RarDelRun( RarDelWalk, r, &r->c, ( r->mainFlags & MHD_LOCK ) != 0,
+                      ( r->mainFlags & MHD_VOLUME ) != 0, del, out, prog, user,
+                      why );
 }

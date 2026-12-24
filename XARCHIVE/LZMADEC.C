@@ -75,18 +75,7 @@
 #define kNumMoveBits         5
 #define kTopValue            (1 << 24)
 
-/*---- Compressed input ---------------------------------------------------- *
- * Either a buffer the caller already holds (read == NULL) or a callback that
- * refills a staging buffer.  'remaining' is what is left of the declared
- * packed size, so a corrupt stream cannot read past its own data.
- *-------------------------------------------------------------------------- */
-typedef struct {
-    LzmaRead       read;       /* NULL: the whole stream is already in memory */
-    void          *user;
-    const uint8_t *p, *end;    /* bytes available right now                   */
-    uint8_t       *stage;      /* owned when read != NULL                     */
-    uint32_t       remaining;  /* packed bytes not yet pulled from 'read'     */
-} CIn;
+/*---- Compressed input (CIn is in LZMADEC.H) ------------------------------ */
 
 /* Ensure at least one byte is available.  0 = end of the packed stream. */
 static int InFill( CIn *s )
@@ -122,17 +111,7 @@ static int InSkip( CIn *s, uint32_t n )
     return 1;
 }
 
-/*---- Range decoder ------------------------------------------------------- *
- * 'avail' is this range-coded stream's byte budget: the whole packed size for
- * LZMA1, one chunk's packed size for LZMA2.
- *-------------------------------------------------------------------------- */
-typedef struct {
-    CIn        *in;
-    uint32_t    avail;
-    uint32_t    range;
-    uint32_t    code;
-    int         corrupted;
-} CRangeDec;
+/*---- Range decoder (CRangeDec is in LZMADEC.H) --------------------------- */
 
 static uint8_t RcByte( CRangeDec *rc )
 {
@@ -242,6 +221,42 @@ static int WinPutByte( CWin *w, uint8_t b )
     return 1;
 }
 
+/* How many bytes can go in at w->pos before WinPutByte would hand the ring
+ * over: up to the ring's end and, when streaming, up to the next flush point.
+ * A run that long or shorter, written in one go and then passed through
+ * WinAdvance, flushes and wraps where a byte at a time would have. */
+static uint32_t WinRoom( const CWin *w )
+{
+    uint32_t room = w->size - w->pos;
+
+    if ( w->emit )
+    {
+        uint32_t held    = w->pos - w->flushed;
+        uint32_t toFlush = ( held < LZ_FLUSH_CHUNK ) ? LZ_FLUSH_CHUNK - held : 1;
+
+        if ( toFlush < room ) room = toFlush;
+    }
+    return room;
+}
+
+/* WinPutByte's bookkeeping and tests for a run of n bytes already written at
+ * w->pos, n no more than WinRoom gave. */
+static int WinAdvance( CWin *w, uint32_t n )
+{
+    w->pos   += n;
+    w->total += n;
+    if ( w->pos == w->size )
+    {
+        if ( !WinFlush( w ) ) return 0;
+        w->pos = w->flushed = 0;
+    }
+    else if ( w->emit && w->pos - w->flushed >= LZ_FLUSH_CHUNK )
+    {
+        if ( !WinFlush( w ) ) return 0;
+    }
+    return 1;
+}
+
 /* The byte 'dist+1' positions back.  The caller has already checked that the
  * distance is within both the produced output and the window. */
 static uint8_t WinBack( CWin *w, uint32_t dist )
@@ -250,37 +265,70 @@ static uint8_t WinBack( CWin *w, uint32_t dist )
     return w->win[ ( w->pos >= d ) ? ( w->pos - d ) : ( w->pos + w->size - d ) ];
 }
 
-static void RcNormalize( CRangeDec *rc )
-{
-    if ( rc->range < kTopValue )
-    {
-        rc->range <<= 8;
-        rc->code = ( rc->code << 8 ) | RcByte( rc );
+/* A byte more of input once the range is under 2^24: about one bit in eight.
+ * Written in place rather than called, so the other seven cost no call. */
+#define RC_NORMALIZE( rc )                                                  \
+    if ( (rc)->range < kTopValue )                                          \
+    {                                                                       \
+        (rc)->range <<= 8;                                                  \
+        (rc)->code = ( (rc)->code << 8 ) | RcByte( rc );                    \
     }
-}
+
+/* One bit against the probability at 'prob', into 'bit'.  RcBit is this; the
+ * literal loops in LzmaRun, which decode eight bits for every literal, use it
+ * in place so that each bit is not a call. */
+#define RC_BIT( rc, prob, bit )                                             \
+    {                                                                       \
+        unsigned v_     = *(prob);                                          \
+        uint32_t bound_ = ( (rc)->range >> kNumBitModelTotalBits ) * v_;    \
+                                                                            \
+        if ( (rc)->code < bound_ )                                          \
+        {                                                                   \
+            v_ += ( kBitModelTotal - v_ ) >> kNumMoveBits;                  \
+            (rc)->range = bound_;                                           \
+            (bit) = 0;                                                      \
+        }                                                                   \
+        else                                                                \
+        {                                                                   \
+            v_ -= v_ >> kNumMoveBits;                                       \
+            (rc)->code  -= bound_;                                          \
+            (rc)->range -= bound_;                                          \
+            (bit) = 1;                                                      \
+        }                                                                   \
+        *(prob) = (uint16_t)v_;                                             \
+        RC_NORMALIZE( rc )                                                  \
+    }
 
 static unsigned RcBit( CRangeDec *rc, uint16_t *prob )
 {
-    unsigned v = *prob;
-    uint32_t bound = ( rc->range >> kNumBitModelTotalBits ) * v;
     unsigned symbol;
 
-    if ( rc->code < bound )
-    {
-        v += ( kBitModelTotal - v ) >> kNumMoveBits;
-        rc->range = bound;
-        symbol = 0;
-    }
-    else
-    {
-        v -= v >> kNumMoveBits;
-        rc->code -= bound;
-        rc->range -= bound;
-        symbol = 1;
-    }
-    *prob = (uint16_t)v;
-    RcNormalize( rc );
+    RC_BIT( rc, prob, symbol )
     return symbol;
+}
+
+/* The coder over a buffer held whole, for SZARC's BCJ2 stage (LZMADEC.H).
+ * BCJ2 does not hold its first byte to zero, so RcInit's complaint about
+ * one is dropped. */
+int LzmaBitStart( LzmaBitDec *d, const uint8_t *src, uint32_t len )
+{
+    d->in.read      = NULL;
+    d->in.stage     = NULL;
+    d->in.remaining = 0;
+    d->in.p         = src;
+    d->in.end       = src + len;
+    d->rc.in        = &d->in;
+    d->rc.avail     = len;
+    if ( !RcInit( &d->rc ) ) return 0;
+    d->rc.corrupted = 0;
+    return 1;
+}
+
+int LzmaBitGet( LzmaBitDec *d, uint16_t *prob )
+{
+    unsigned bit = RcBit( &d->rc, prob );
+
+    return d->rc.corrupted ? -1 : (int)bit;
 }
 
 static uint32_t RcDirect( CRangeDec *rc, unsigned numBits )
@@ -293,7 +341,7 @@ static uint32_t RcDirect( CRangeDec *rc, unsigned numBits )
         rc->code -= rc->range;
         t = 0 - ( (uint32_t)rc->code >> 31 ); /* 0xFFFFFFFF on borrow, else 0 */
         rc->code += rc->range & t;
-        RcNormalize( rc );
+        RC_NORMALIZE( rc )
         res <<= 1;
         res += t + 1;
     } while ( --numBits );
@@ -437,17 +485,25 @@ static int LzmaRun( CLzma *s, CRangeDec *rc, CWin *w, uint32_t limit )
                 matchByte = WinBack( w, rep0 );
                 do
                 {
-                    unsigned matchBit = ( matchByte >> 7 ) & 1;
-                    unsigned bit;
+                    unsigned  matchBit = ( matchByte >> 7 ) & 1;
+                    unsigned  bit;
+                    uint16_t *probBit;
                     matchByte <<= 1;
-                    bit = RcBit( rc, probLit + ( ( 1 + matchBit ) << 8 ) + symbol );
+                    probBit = probLit + ( ( 1 + matchBit ) << 8 ) + symbol;
+                    RC_BIT( rc, probBit, bit )
                     symbol = ( symbol << 1 ) | bit;
                     if ( matchBit != bit )
                         break;
                 } while ( symbol < 0x100 );
             }
             while ( symbol < 0x100 )
-                symbol = ( symbol << 1 ) | RcBit( rc, probLit + symbol );
+            {
+                unsigned  bit;
+                uint16_t *probBit = probLit + symbol;
+
+                RC_BIT( rc, probBit, bit )
+                symbol = ( symbol << 1 ) | bit;
+            }
 
             if ( !WinPutByte( w, (uint8_t)symbol ) ) { ret = w->err; break; }
             pos++;
@@ -581,14 +637,34 @@ static int LzmaRun( CLzma *s, CRangeDec *rc, CWin *w, uint32_t limit )
             if ( pos + len > limit )
                 len = limit - pos;    /* clamp (defensive) */
 
+            /* In runs that stop at the ring's end, at the end of the source's
+             * way round it and at the next flush point, so that the flushing
+             * and wrapping fall where they did a byte at a time.  Forward,
+             * a byte at a time within a run: when the distance is shorter
+             * than the match the source runs into what this match wrote. */
             {
-                int cancelled = 0;
-                do
+                uint32_t d         = rep0 + 1;
+                int      cancelled = 0;
+
+                while ( len > 0 )
                 {
-                    uint8_t b = WinBack( w, rep0 );
-                    if ( !WinPutByte( w, b ) ) { cancelled = 1; break; }
-                    pos++;
-                } while ( --len );
+                    uint32_t       from = ( w->pos >= d ) ? w->pos - d
+                                                          : w->pos + w->size - d;
+                    uint32_t       n    = WinRoom( w );
+                    uint8_t       *dst  = w->win + w->pos;
+                    const uint8_t *src  = w->win + from;
+                    uint32_t       left;
+
+                    if ( n > len ) n = len;
+                    if ( n > w->size - from ) n = w->size - from;
+                    for ( left = n; left > 0; left-- )
+                    {
+                        *dst++ = *src++;
+                    }
+                    pos += n;
+                    len -= (unsigned)n;
+                    if ( !WinAdvance( w, n ) ) { cancelled = 1; break; }
+                }
                 if ( cancelled ) { ret = w->err; break; }
             }
         }
@@ -808,11 +884,22 @@ static int Lzma2RunStream( CIn *in, CWin *w, uint32_t unpackTotal )
                 w->dictBase = w->total;      /* reset dictionary here */
             if ( w->total + size > unpackTotal ) { rcCode = SZ_ERR_DATA; break; }
 
+            /* As much at a time as the input stage holds and the window
+             * takes before its next flush (WinRoom); the input is read and
+             * the ring handed over at the same points as a byte at a time. */
             while ( size )
             {
+                uint32_t n, room;
+
                 if ( !InFill( in ) ) { rcCode = SZ_ERR_DATA; break; }
-                if ( !WinPutByte( w, *in->p++ ) ) { rcCode = w->err; break; }
-                size--;
+                n = (uint32_t)( in->end - in->p );
+                if ( n > size ) n = size;
+                room = WinRoom( w );
+                if ( n > room ) n = room;
+                memcpy( w->win + w->pos, in->p, n );
+                in->p += n;
+                size  -= n;
+                if ( !WinAdvance( w, n ) ) { rcCode = w->err; break; }
             }
             if ( rcCode != SZ_OK ) break;
             /* A following LZMA chunk must reset state (spec); rely on its

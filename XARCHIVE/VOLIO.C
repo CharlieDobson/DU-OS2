@@ -29,6 +29,7 @@
 struct VolFile {
     FILE  *fp;          /* the ONE open handle, on volume cur          */
     int    cur;         /* which volume fp is on, -1 when none         */
+    long   fpos;        /* where in that volume fp is, -1 when unknown */
     int    n;           /* volumes joined (1 = ordinary single file)   */
     int    isSet;       /* the name is <base>.<digits>, set or not      */
     long   total;       /* bytes across all of them                    */
@@ -103,30 +104,6 @@ static void VolFreeArrays( VolFile *v )
     v->len   = NULL;
 }
 
-/* Case-insensitive compares.  Written out rather than using stricmp/strcasecmp
- * because the three compilers this builds under spell that differently. */
-static int VolLowerCh( int c )
-{
-    return ( c >= 'A' && c <= 'Z' ) ? c - 'A' + 'a' : c;
-}
-
-static int VolLowerCmpN( const char *a, const char *b, int n )
-{
-    int i;
-
-    for ( i = 0; i < n; i++ )
-    {
-        int d = VolLowerCh( (unsigned char)a[i] ) - VolLowerCh( (unsigned char)b[i] );
-        if ( d ) return d;
-    }
-    return 0;
-}
-
-static int VolLowerCmp( const char *a, const char *b )
-{
-    return VolLowerCmpN( a, b, (int)strlen( b ) );
-}
-
 static int VolIsAlpha( int c )
 {
     return ( c >= 'a' && c <= 'z' ) || ( c >= 'A' && c <= 'Z' );
@@ -140,7 +117,8 @@ static int VolSelect( VolFile *v, int idx )
     if ( v->fp ) { fclose( v->fp ); v->fp = NULL; }
     v->fp = fopen( v->name[idx], "rb" );
     if ( !v->fp ) { v->cur = -1; return 0; }
-    v->cur = idx;
+    v->cur  = idx;
+    v->fpos = 0;
     return 1;
 }
 
@@ -152,6 +130,7 @@ int VolOpen( const char *path, VolFile **out )
     char     buf[VOL_MAX_PATH];
     int      at, width, i, count;
     long     lenOne;
+    long    *found = NULL;      /* each volume's length, as it was found */
 
     *out = NULL;
 
@@ -169,17 +148,26 @@ int VolOpen( const char *path, VolFile **out )
     if ( at > 0 && (int)strlen( path ) < VOL_MAX_PATH )
     {
         /* Count forwards from .001 whichever volume was actually named: a
-         * user who opens .003 means the archive, not the fragment. */
+         * user who opens .003 means the archive, not the fragment.  The
+         * lengths are kept, so each volume is opened once here and not
+         * again below; without the memory for them, they are measured
+         * again below as before. */
+        found = (long *)malloc( VOL_MAX_VOLUMES * sizeof( long ) );
         for ( i = 1; i <= VOL_MAX_VOLUMES; i++ )
         {
+            long l;
+
             if ( !VolMakeName( path, at, width, i, buf, VOL_MAX_PATH ) ) break;
-            if ( VolFileLength( buf ) < 0 ) break;
+            l = VolFileLength( buf );
+            if ( l < 0 ) break;
+            if ( found ) found[i - 1] = l;
             count = i;
         }
     }
 
     if ( count < 2 )
     {
+        free( found );
         /* Not a split set (or a set of one): behave as the plain file. */
         v->n     = 1;
         v->name  = (char **)calloc( 1, sizeof( char * ) );
@@ -202,7 +190,7 @@ int VolOpen( const char *path, VolFile **out )
         v->start = (long *)calloc( (size_t)count, sizeof( long ) );
         v->len   = (long *)calloc( (size_t)count, sizeof( long ) );
         if ( !v->name || !v->start || !v->len )
-        { VolFreeArrays( v ); free( v ); return SZ_ERR_MEMORY; }
+        { free( found ); VolFreeArrays( v ); free( v ); return SZ_ERR_MEMORY; }
 
         v->total = 0;
         for ( i = 0; i < count; i++ )
@@ -212,14 +200,15 @@ int VolOpen( const char *path, VolFile **out )
             VolMakeName( path, at, width, i + 1, buf, VOL_MAX_PATH );
             v->name[i] = (char *)malloc( strlen( buf ) + 1 );
             if ( !v->name[i] )
-            { VolFreeArrays( v ); free( v ); return SZ_ERR_MEMORY; }
+            { free( found ); VolFreeArrays( v ); free( v ); return SZ_ERR_MEMORY; }
             strcpy( v->name[i], buf );
-            l = VolFileLength( buf );
+            l = found ? found[i] : VolFileLength( buf );
             if ( l < 0 ) l = 0;
             v->start[i] = v->total;
             v->len[i]   = l;
             v->total   += l;
         }
+        free( found );
     }
 
     v->pos = 0;
@@ -300,14 +289,31 @@ uint32_t VolRead( void *buf, uint32_t size, uint32_t count, VolFile *v )
 
         if ( v->pos >= v->total ) break;
 
-        for ( i = 0; i < v->n; i++ )
-            if ( v->pos >= v->start[i] && v->pos < v->start[i] + v->len[i] )
-            { idx = i; break; }
+        /* The volume already open first: the volumes do not overlap, so
+         * when it holds pos it is the one the search would find. */
+        if ( v->cur >= 0 && v->pos >= v->start[v->cur] &&
+             v->pos < v->start[v->cur] + v->len[v->cur] )
+        {
+            idx = v->cur;
+        }
+        else
+        {
+            for ( i = 0; i < v->n; i++ )
+            {
+                if ( v->pos >= v->start[i] && v->pos < v->start[i] + v->len[i] )
+                { idx = i; break; }
+            }
+        }
         if ( idx < 0 ) break;
         if ( !VolSelect( v, idx ) ) break;
 
+        /* No seek when the file is there already, after a whole read. */
         inVol = v->pos - v->start[idx];
-        if ( fseek( v->fp, inVol, SEEK_SET ) != 0 ) break;
+        if ( inVol != v->fpos )
+        {
+            if ( fseek( v->fp, inVol, SEEK_SET ) != 0 ) { v->fpos = -1; break; }
+            v->fpos = inVol;
+        }
 
         chunk = (uint32_t)( v->len[idx] - inVol ); /* left in this volume */
         if ( chunk > want - got ) chunk = want - got;
@@ -315,7 +321,12 @@ uint32_t VolRead( void *buf, uint32_t size, uint32_t count, VolFile *v )
         n = (uint32_t)fread( p + got, 1, chunk, v->fp );
         got    += n;
         v->pos += (long)n;
-        if ( n != chunk ) break;                   /* short: stop here */
+        if ( n != chunk )                          /* short: stop here */
+        {
+            v->fpos = -1;
+            break;
+        }
+        v->fpos = inVol + (long)n;
     }
 
     return got / size;
@@ -359,7 +370,7 @@ static int VolRarPartField( const char *path, int *widthOut )
     int end, i;
 
     if ( len < 10 ) return -1;
-    if ( VolLowerCmp( path + len - 4, ".rar" ) != 0 ) return -1;
+    if ( ArcNameCmp( path + len - 4, ".rar", 4, 0 ) != 0 ) return -1;
 
     end = len - 4;                       /* just past the digits */
     i   = end;
@@ -367,7 +378,7 @@ static int VolRarPartField( const char *path, int *widthOut )
         i--;
     if ( i == end ) return -1;           /* no digits before .rar */
     if ( i < 5 ) return -1;
-    if ( VolLowerCmpN( path + i - 5, ".part", 5 ) != 0 ) return -1;
+    if ( ArcNameCmp( path + i - 5, ".part", 5, 0 ) != 0 ) return -1;
 
     *widthOut = end - i;
     return i;
@@ -470,7 +481,7 @@ int VolRarNextName( const char *cur, char *buf, int buflen )
     }
 
     /* base.rar -> base.r00 */
-    if ( len >= 4 && VolLowerCmp( cur + len - 4, ".rar" ) == 0 )
+    if ( len >= 4 && ArcNameCmp( cur + len - 4, ".rar", 4, 0 ) == 0 )
     {
         memcpy( buf, cur, (size_t)len );
         buf[len-3] = 'r';
@@ -514,9 +525,4 @@ long VolVolumeStart( VolFile *v, int i )
 long VolVolumeLen( VolFile *v, int i )
 {
     return ( v && i >= 0 && i < v->n ) ? v->len[i] : 0L;
-}
-
-const char *VolPath( VolFile *v )
-{
-    return ( v && v->name && v->name[0] ) ? v->name[0] : "";
 }

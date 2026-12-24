@@ -37,7 +37,6 @@
 #define IDD_OVERWRITE                   109
 #define IDD_PASSWORD                    110
 #define IDD_COMMENT                     111
-#define IDD_SUPPORT                     112
 #define IDD_COMPRESS                    113
 
 /* commands (menu items and the toolbar buttons alike) */
@@ -52,7 +51,6 @@
 #define IDM_FILE_COMPRESS               211
 #define IDM_ARCHIVE_DELETE              212   /* the Win32s tree's number */
 #define IDM_HELP_ABOUT                  301
-#define IDM_HELP_SUPPORT                302
 
 /* controls */
 #define IDC_LIST                        1000

@@ -42,7 +42,6 @@
 #include "crc32.h"
 
 #define WALK_MAX_DEPTH   100
-#define SNIFF_BYTES      16384U
 
 /* The most file data one archive may be given: 2000 MB (times 1,048,576).
  * Every offset the writers use is a signed 'long', so the archive FILE has
@@ -61,22 +60,6 @@ static int IsSep( char c ) { return c == '\\' || c == '/'; }
 static int LowerC( int c )
 {
     return ( c >= 'A' && c <= 'Z' ) ? c - 'A' + 'a' : c;
-}
-
-/* Case-insensitive compare that treats '/' and '\' as the same character -
- * one archive can hold both. */
-static int PathCmp( const char *a, const char *b )
-{
-    for ( ;; )
-    {
-        int ca = (unsigned char)*a++, cb = (unsigned char)*b++;
-        if ( IsSep( (char)ca ) ) ca = '\\';
-        if ( IsSep( (char)cb ) ) cb = '\\';
-        ca = LowerC( ca );
-        cb = LowerC( cb );
-        if ( ca != cb ) return ca - cb;
-        if ( ca == 0 ) return 0;
-    }
 }
 
 static char *DupStr( const char *s )
@@ -214,12 +197,7 @@ int ArcCompFormatFromName( const char *archivePath )
 {
     const char *leaf = LeafOf( archivePath ? archivePath : "" );
     const char *dot = strrchr( leaf, '.' );
-    return ( dot && PathCmp( dot, ".7z" ) == 0 ) ? ARC_CF_7Z : ARC_CF_ZIP;
-}
-
-const char *ArcCompFormatName( int fmt )
-{
-    return ( fmt == ARC_CF_7Z ) ? "7z" : "Zip";
+    return ( dot && ArcNameCmp( dot, ".7z", -1, 1 ) == 0 ) ? ARC_CF_7Z : ARC_CF_ZIP;
 }
 
 void ArcCompSetFormat( ArcCompJob *j, int fmt )   { j->fmt = fmt; }
@@ -369,7 +347,7 @@ static int BaseIndex( ArcCompJob *j, const char *dir )
 {
     int i;
     for ( i = 0; i < j->nBases; i++ )
-        if ( PathCmp( j->bases[i], dir ) == 0 ) return i;
+        if ( ArcNameCmp( j->bases[i], dir, -1, 1 ) == 0 ) return i;
     if ( j->nBases >= 65535 ) return -1;
     if ( ListAdd( &j->bases, &j->nBases, dir ) != SZ_OK ) return -1;
     return j->nBases - 1;
@@ -457,7 +435,7 @@ static int AddFound( ArcCompJob *j, int base, const char *rel,
 
     if ( !( f->attr & 0x10 ) )
     {
-        if ( PathCmp( full, j->outFull ) == 0 ) return SZ_OK;  /* ourselves */
+        if ( ArcNameCmp( full, j->outFull, -1, 1 ) == 0 ) return SZ_OK;  /* ourselves */
         if ( f->tooBig )
         {
             j->nBig++;
@@ -639,8 +617,8 @@ static ArcCompJob *g_sortJob;
 static int DupCmp( const void *a, const void *b )
 {
     uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
-    int c = PathCmp( CompStoredName( g_sortJob, &g_sortJob->ents[x] ),
-                     CompStoredName( g_sortJob, &g_sortJob->ents[y] ) );
+    int c = ArcNameCmp( CompStoredName( g_sortJob, &g_sortJob->ents[x] ),
+                     CompStoredName( g_sortJob, &g_sortJob->ents[y] ), -1, 1 );
     if ( c ) return c;
     return ( x < y ) ? -1 : ( x > y ) ? 1 : 0;
 }
@@ -661,7 +639,7 @@ static int DropDuplicates( ArcCompJob *j )
         CompEntry *prev = &j->ents[idx[i - 1]];
         CompEntry *cur  = &j->ents[idx[i]];
 
-        if ( PathCmp( CompStoredName( j, prev ), CompStoredName( j, cur ) ) != 0 )
+        if ( ArcNameCmp( CompStoredName( j, prev ), CompStoredName( j, cur ), -1, 1 ) != 0 )
             continue;
         /* The first of each run of equal names was kept; this one goes.  A
          * FILE that goes is counted and can be named, since its data is not
@@ -734,13 +712,6 @@ int ArcCompScan( ArcCompJob *j, const char *archivePath,
 
     j->scanned = 1;
     return SZ_OK;
-}
-
-int      ArcCompCount( ArcCompJob *j )   { return (int)j->nOrder; }
-uint32_t ArcCompTotalKB( ArcCompJob *j )
-{
-    /* Rounded up without adding first: a pinned total plus 1023 would wrap. */
-    return j->totalBytes / 1024 + ( ( j->totalBytes & 1023 ) ? 1 : 0 );
 }
 
 /*===========================================================================
@@ -989,27 +960,6 @@ int CompSniff( const uint8_t *b, uint32_t n, uint32_t fileSize, int *isText, uns
  * Run
  *===========================================================================*/
 
-/* A name for the archive while it is being written: beside the target, so
- * the final rename stays on one drive. */
-static void TempName( const char *target, char *dst, int size )
-{
-    char dir[SZ_MAX_NAME * 2];
-    const char *leaf = LeafOf( target );
-    int  i;
-
-    lstrcpyn( dir, target, (int)( leaf - target ) + 1 );
-    for ( i = 0; i < 1000; i++ )
-    {
-        char  name[16];
-        FILE *t;
-        sprintf( name, "XARC%04d.TMP", i );
-        JoinPath( dst, size, dir, name );
-        t = fopen( dst, "rb" );
-        if ( !t ) return;
-        fclose( t );
-    }
-}
-
 /* The archive is in place: take the archive bit off each file in it whose
  * bit was set when it was found.  Each one is a directory write - DOS flushes
  * the sector on every attribute change - so a long list on an uncached disk
@@ -1054,8 +1004,10 @@ int ArcCompRun( ArcCompJob *j, const char *archivePath,
     j->outBytes = 0;
     j->nUnread = 0;
 
-    TempName( j->outFull, temp, sizeof( temp ) );
-    f = fopen( temp, "w+b" );
+    /* The archive is written beside its target, so the last rename stays on
+     * one drive. */
+    f = ArcTempBeside( j->outFull, "XARC", temp, sizeof( temp ) )
+        ? fopen( temp, "w+b" ) : NULL;
     if ( !f )
     {
         CompSetProblem( j, j->outFull );

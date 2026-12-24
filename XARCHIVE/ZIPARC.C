@@ -7,19 +7,20 @@
  * file-time restore removed.  Restructured from a one-shot ExtractZip into the
  * open/list/extract-subset shape that SZARC uses, and returning the shared
  * SZ_ERR_* result codes.  Supports stored (0), imploded (6) and deflated (8)
- * entries; the inflater has been table-driven since 2026-10-07 (see Inflate).
+ * entries; the inflater (INFLATE.C, shared with MSZIP) is table-driven.
  *===========================================================================*/
 
 #include <windows.h>     /* lstrcpyn */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <direct.h>      /* _mkdir */
 
 #include "ziparc.h"
 #include "arccryp.h"    /* ZipCrypto + WinZip AES */
 #include "platform.h"   /* SetFileDosMTime */
 #include "volio.h"      /* .zip.001/.002/... joined into one stream */
+#include "crc32.h"
+#include "inflate.h"    /* the deflate decoder, shared with MSZIPDEC.C */
 
 /*---- ZIP structure constants --------------------------------------------- */
 #define SIG_LOCAL   0x04034B50UL
@@ -68,6 +69,8 @@ typedef struct {
     AesCtrState   ctr;
     HmacSha1Ctx   mac;
     uint32_t      nproc;        /* ciphertext bytes seen; see CiphFinish */
+    uint32_t      dataLen;      /* the packed data, cipher overhead removed */
+    long          dataStart;    /* where it starts (ZipOpenData)            */
 } ZipCipher;
 
 static void CiphDecrypt( ZipCipher *c, uint8_t *buf, uint32_t len )
@@ -135,267 +138,56 @@ typedef struct {
 } EndRec;
 #pragma pack()
 
-/*---- CRC-32 (self-contained, reflected, poly 0xEDB88320) ----------------- */
-static uint32_t      crcTable[256];
-static int           crcInited = 0;
-
-static void BuildCrcTable( void )
-{
-    uint32_t c;
-    int n, k;
-    for ( n = 0; n < 256; n++ )
-    {
-        c = (uint32_t)n;
-        for ( k = 0; k < 8; k++ )
-            c = ( c & 1 ) ? ( 0xEDB88320UL ^ ( c >> 1 ) ) : ( c >> 1 );
-        crcTable[n] = c;
-    }
-    crcInited = 1;
-}
-
-static uint32_t UpdateCrc( uint32_t crc,
-                           const uint8_t *buf, uint32_t len )
-{
-    if ( !crcInited ) BuildCrcTable();
-    crc ^= 0xFFFFFFFFUL;
-    while ( len-- )
-        crc = crcTable[(uint8_t)( crc ^ *buf++ )] ^ ( crc >> 8 );
-    return crc ^ 0xFFFFFFFFUL;
-}
-
 /*===========================================================================
- * Inflate (RFC 1951) - sliding-window decoder streaming to a FILE
+ * The entry's data as bits, and where decoded bytes go
  *
- * TABLE-DRIVEN since 2026-10-07.  Every code used to be resolved a bit at a
- * time, with a call per bit and another per input byte, which made a zip
- * about thirty times slower to extract than the same files in an MSZIP
- * cabinet (MSZIPDEC.C).  Now, as there:
- *
- *   a code of up to FAST_BITS bits - nearly every code in a real stream - is
- *   one lookup in a table indexed by the next FAST_BITS input bits; only a
- *   longer one walks the code lengths;
- *
- *   input arrives BR_INBUF bytes at a time, decrypted a buffer at a time,
- *   and never past the entry's own data, so CiphFinish's byte count holds;
- *
- *   output goes straight into the 32 KB window - a match is copied in runs -
- *   and the window goes to the sink (CRC, file, memory) each time it fills.
- *
- * Corrupt data is refused where zlib refuses it: a code set that is
- * over-subscribed, a length repeat with nothing before it or running past
- * the end, no end-of-block code, a stored block whose length check fails,
- * and a distance back past the first byte.
+ * Inflate is INFLATE.C's decoder, shared with MSZIPDEC.C; Explode below is
+ * this file's own.  Both read the entry through one BitReader: input
+ * arrives BR_INBUF bytes at a time, decrypted a buffer at a time, and never
+ * past the entry's own data, so CiphFinish's byte count holds.
  *===========================================================================*/
 #define WSIZE        32768U
 #define WSIZE_MASK   (WSIZE - 1)
 #define BR_INBUF     4096U
 
 typedef struct {
+    InfBits        b;           /* first: BrLoad is handed &b             */
     VolFile       *fp;
-    unsigned long  bitsLeft;    /* real bits in bitBuf; those above are 0  */
-    unsigned long  bitBuf;      /* the next bit is bit 0                   */
     uint32_t       bytesLeft;   /* data not yet read from the file         */
-    int            eof;         /* a bit was wanted past the end           */
     ZipCipher     *ciph;        /* NULL for a plaintext entry              */
-    uint8_t       *in;          /* BR_INBUF bytes, read and decrypted      */
-    unsigned int   inPos;
-    unsigned int   inLen;
+    uint8_t       *buf;         /* BR_INBUF bytes, read and decrypted      */
 } BitReader;
-
-static void BrInit( BitReader *br, VolFile *fp, uint32_t compSize,
-                    ZipCipher *ciph, uint8_t *inBuf )
-{
-    br->fp = fp; br->bitsLeft = 0; br->bitBuf = 0;
-    br->bytesLeft = compSize; br->eof = 0;
-    br->ciph = ciph;
-    br->in = inBuf; br->inPos = 0; br->inLen = 0;
-}
 
 /* Read and decrypt the next buffer of the entry's data.  -1 when there is no
  * more (or the read failed).  Decryption happens here and nowhere else: this
  * is where the compressed stream turns into bytes, and the decompressors
  * above never learn that an entry was encrypted. */
-static int BrLoad( BitReader *br )
+static int BrLoad( InfBits *b )
 {
-    unsigned int n = ( br->bytesLeft > BR_INBUF ) ? BR_INBUF
-                                                  : (unsigned int)br->bytesLeft;
+    BitReader   *br = (BitReader *)b;
+    unsigned int n  = ( br->bytesLeft > BR_INBUF ) ? BR_INBUF
+                                                   : (unsigned int)br->bytesLeft;
     if ( n == 0 ) return -1;
-    n = (unsigned int)VolRead( br->in, 1, n, br->fp );
+    n = (unsigned int)VolRead( br->buf, 1, n, br->fp );
     if ( n == 0 ) { br->bytesLeft = 0; return -1; }
-    CiphDecrypt( br->ciph, br->in, n );
+    CiphDecrypt( br->ciph, br->buf, n );
     br->bytesLeft -= n;
-    br->inPos = 0;
-    br->inLen = n;
+    b->in    = br->buf;
+    b->inPos = 0;
+    b->inLen = n;
     return 0;
 }
 
-/* At least 'n' bits (n <= 24) in bitBuf.  -1 when the data ends first; the
- * bits that are there stay, and the ones above them read as 0. */
-static int BrNeed( BitReader *br, unsigned n )
+static void BrInit( BitReader *br, VolFile *fp, uint32_t compSize,
+                    ZipCipher *ciph, uint8_t *inBuf )
 {
-    while ( br->bitsLeft < n )
-    {
-        if ( br->inPos == br->inLen && BrLoad( br ) ) return -1;
-        br->bitBuf |= (unsigned long)br->in[br->inPos++] << br->bitsLeft;
-        br->bitsLeft += 8;
-    }
-    return 0;
+    memset( &br->b, 0, sizeof( br->b ) );
+    br->b.load    = BrLoad;
+    br->fp        = fp;
+    br->bytesLeft = compSize;
+    br->ciph      = ciph;
+    br->buf       = inBuf;
 }
-
-static unsigned long BrBits( BitReader *br, unsigned n )
-{
-    if ( BrNeed( br, n ) ) { br->eof = 1; return 0; }
-    return br->bitBuf & ( ( 1UL << n ) - 1UL );
-}
-
-static void BrConsume( BitReader *br, unsigned n )
-{
-    br->bitBuf >>= n;
-    br->bitsLeft -= n;
-}
-
-static unsigned long BrRead( BitReader *br, unsigned n )
-{
-    unsigned long v = BrBits( br, n );
-    BrConsume( br, n );
-    return v;
-}
-
-#define MAX_BITS   15
-#define MAX_CODES  288
-#define FAST_BITS  9
-#define FAST_SIZE  ( 1U << FAST_BITS )
-
-/* fast[] holds ( length << 9 ) | symbol for each code of up to FAST_BITS
- * bits, at every index whose low bits are that code as it arrives; 0 means
- * the code there is longer - no real code has length 0. */
-typedef struct {
-    unsigned short count[MAX_BITS + 1];  /* codes of each length           */
-    unsigned short symbol[MAX_CODES];    /* symbols in canonical order     */
-    unsigned short fast[FAST_SIZE];
-} HuffTree;
-
-/* -1 for a set of lengths that is over-subscribed.  An incomplete set is
- * allowed, as RFC 1951 allows a distance tree of one code; a bit pattern
- * that is no code at all is caught when it is decoded. */
-static int BuildHuff( HuffTree *ht, const unsigned char *lens, int n )
-{
-    unsigned short offs[MAX_BITS + 2];
-    unsigned long  next[MAX_BITS + 2];
-    unsigned long  code;
-    int            len, sym, left;
-
-    memset( ht->count, 0, sizeof( ht->count ) );
-    for ( sym = 0; sym < n; sym++ )
-        ht->count[lens[sym]]++;
-    ht->count[0] = 0;
-
-    left = 1;
-    for ( len = 1; len <= MAX_BITS; len++ )
-    {
-        left <<= 1;
-        left -= ht->count[len];
-        if ( left < 0 ) return -1;
-    }
-
-    offs[1] = 0;
-    for ( len = 1; len < MAX_BITS; len++ )
-        offs[len + 1] = (unsigned short)( offs[len] + ht->count[len] );
-    for ( sym = 0; sym < n; sym++ )
-        if ( lens[sym] ) ht->symbol[offs[lens[sym]]++] = (unsigned short)sym;
-
-    /* RFC 1951 sends a code's most significant bit first, into a stream
-     * read least significant first, so the index is the code reversed. */
-    memset( ht->fast, 0, sizeof( ht->fast ) );
-    code = 0;
-    for ( len = 1; len <= MAX_BITS; len++ )
-    {
-        code = ( code + ht->count[len - 1] ) << 1;
-        next[len] = code;
-    }
-    for ( sym = 0; sym < n; sym++ )
-    {
-        unsigned long rev = 0, val;
-        int           i;
-
-        len = lens[sym];
-        if ( !len || len > FAST_BITS ) continue;
-        val = next[len]++;
-        for ( i = 0; i < len; i++ )
-        {
-            rev = ( rev << 1 ) | ( val & 1 );
-            val >>= 1;
-        }
-        for ( ; rev < FAST_SIZE; rev += 1UL << len )
-            ht->fast[rev] = (unsigned short)( ( len << 9 ) | sym );
-    }
-    return 0;
-}
-
-/* The next symbol, or -1 for a pattern that is no code or a code that
- * would need bits past the end of the data. */
-static int HuffDecode( const HuffTree *ht, BitReader *br )
-{
-    unsigned int entry, len;
-    int          code, first, index, count;
-
-    BrNeed( br, MAX_BITS );            /* short only at the very end */
-    entry = ht->fast[br->bitBuf & ( FAST_SIZE - 1 )];
-    if ( entry )
-    {
-        len = entry >> 9;
-        if ( len > br->bitsLeft ) { br->eof = 1; return -1; }
-        BrConsume( br, len );
-        return (int)( entry & 0x1FF );
-    }
-
-    /* Longer than the table: walk the lengths a code bit at a time.  'code'
-     * never falls below 'first', so the subtraction cannot wrap. */
-    code = first = index = 0;
-    for ( len = 1; len <= MAX_BITS; len++ )
-    {
-        if ( len > br->bitsLeft ) { br->eof = 1; return -1; }
-        code |= (int)( ( br->bitBuf >> ( len - 1 ) ) & 1 );
-        count = ht->count[len];
-        if ( code - first < count )
-        {
-            BrConsume( br, len );
-            return ht->symbol[index + code - first];
-        }
-        index += count;
-        first  = ( first + count ) << 1;
-        code <<= 1;
-    }
-    return -1;
-}
-
-static void StaticLens( unsigned char *llit, unsigned char *ldist )
-{
-    int i;
-    for ( i = 0;   i <= 143; i++ ) llit[i] = 8;
-    for ( i = 144; i <= 255; i++ ) llit[i] = 9;
-    for ( i = 256; i <= 279; i++ ) llit[i] = 7;
-    for ( i = 280; i <= 287; i++ ) llit[i] = 8;
-    for ( i = 0;   i <= 31;  i++ ) ldist[i] = 5;
-}
-
-static const unsigned short lenBase[29] = {
-    3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,
-    35,43,51,59,67,83,99,115,131,163,195,227,258
-};
-static const unsigned char lenExtra[29] = {
-    0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,
-    3,3,3,3,4,4,4,4,5,5,5,5,0
-};
-static const unsigned short distBase[30] = {
-    1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,
-    257,385,513,769,1025,1537,2049,3073,4097,6145,
-    8193,12289,16385,24577
-};
-static const unsigned char distExtra[30] = {
-    0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,
-    7,7,8,8,9,9,10,10,11,11,12,12,13,13
-};
 
 #define OBUF_SIZE 8192U
 
@@ -416,7 +208,7 @@ typedef struct {
 static int OutWrite( OutBuf *o, const uint8_t *p, unsigned int n )
 {
     if ( n == 0 ) return 0;
-    o->crc = UpdateCrc( o->crc, p, (uint32_t)n );
+    o->crc = Crc32Update( o->crc, p, (uint32_t)n );
     if ( o->out && fwrite( p, 1, n, o->out ) != n )
     {                                        /* out == NULL => test only */
         o->rc = SZ_ERR_WRITE;
@@ -450,188 +242,12 @@ static int OutByte( OutBuf *o, uint8_t b )
     return 0;
 }
 
-/* Inflate's window, which is also its output buffer: win[0..pos) has not
- * been sent on yet, and win[pos..WSIZE) still holds the lap before. */
-typedef struct {
-    uint8_t       *win;
-    unsigned int   pos;
-    unsigned long  total;    /* bytes decoded so far - how far back a
-                              * distance may reach */
-} InfWin;
-
-static int WinPut( InfWin *w, OutBuf *o, uint8_t b )
+/*---- Inflate (method 8) ---------------------------------------------------- */
+static int InflateSink( void *user, const uint8_t *p, unsigned int n )
 {
-    w->win[w->pos++] = b;
-    w->total++;
-    if ( w->pos == WSIZE )
-    {
-        w->pos = 0;
-        return OutWrite( o, w->win, WSIZE );
-    }
-    return 0;
-}
+    OutBuf *o = (OutBuf *)user;
 
-static int InflateStored( BitReader *br, OutBuf *o, InfWin *w )
-{
-    unsigned int len, nlen;
-
-    BrConsume( br, (unsigned)( br->bitsLeft & 7U ) );  /* to a byte boundary */
-    len  = (unsigned int)BrRead( br, 16 );
-    nlen = (unsigned int)BrRead( br, 16 );
-    if ( br->eof || len != ( ~nlen & 0xFFFFU ) ) return SZ_ERR_DATA;
-
-    while ( len > 0 )
-    {
-        if ( br->bitsLeft >= 8 )            /* whole bytes already taken in */
-        {
-            if ( WinPut( w, o, (uint8_t)br->bitBuf ) ) return o->rc;
-            BrConsume( br, 8 );
-            len--;
-        }
-        else                                /* then straight from the buffer */
-        {
-            unsigned int run;
-
-            if ( br->inPos == br->inLen && BrLoad( br ) ) return SZ_ERR_DATA;
-            run = br->inLen - br->inPos;
-            if ( run > len ) run = len;
-            if ( run > WSIZE - w->pos ) run = WSIZE - w->pos;
-            memcpy( w->win + w->pos, br->in + br->inPos, run );
-            br->inPos += run;
-            w->pos    += run;
-            w->total  += run;
-            len       -= run;
-            if ( w->pos == WSIZE )
-            {
-                w->pos = 0;
-                if ( OutWrite( o, w->win, WSIZE ) ) return o->rc;
-            }
-        }
-    }
-    return SZ_OK;
-}
-
-static int InflateCodes( BitReader *br, OutBuf *o, InfWin *w,
-                         const HuffTree *hl, const HuffTree *hd )
-{
-    uint8_t       *win = w->win;
-    unsigned int   pos = w->pos;
-    int            rc  = SZ_OK;
-
-    for ( ;; )
-    {
-        int sym = HuffDecode( hl, br );
-
-        if ( sym < 256 )
-        {
-            if ( sym < 0 ) { rc = SZ_ERR_DATA; break; }
-            win[pos++] = (uint8_t)sym;
-            w->total++;
-            if ( pos == WSIZE )
-            {
-                pos = 0;
-                if ( OutWrite( o, win, WSIZE ) ) { rc = o->rc; break; }
-            }
-        }
-        else if ( sym == 256 )
-            break;
-        else
-        {
-            unsigned int len, dist, src;
-            int          li = sym - 257, di;
-
-            if ( li >= 29 ) { rc = SZ_ERR_DATA; break; }
-            len = lenBase[li] + (unsigned int)BrRead( br, lenExtra[li] );
-            di  = HuffDecode( hd, br );
-            if ( di < 0 || di >= 30 ) { rc = SZ_ERR_DATA; break; }
-            dist = distBase[di] + (unsigned int)BrRead( br, distExtra[di] );
-            if ( br->eof || dist > w->total ) { rc = SZ_ERR_DATA; break; }
-            w->total += len;
-
-            /* In runs that wrap neither end; a byte at a time inside a run,
-             * so a distance shorter than the length repeats as it should. */
-            src = ( pos - dist ) & WSIZE_MASK;
-            while ( len > 0 )
-            {
-                unsigned int run = len, i;
-
-                if ( run > WSIZE - pos ) run = WSIZE - pos;
-                if ( run > WSIZE - src ) run = WSIZE - src;
-                for ( i = 0; i < run; i++ ) win[pos + i] = win[src + i];
-                pos += run;
-                src  = ( src + run ) & WSIZE_MASK;
-                len -= run;
-                if ( pos == WSIZE )
-                {
-                    pos = 0;
-                    if ( OutWrite( o, win, WSIZE ) ) { rc = o->rc; goto out; }
-                }
-            }
-        }
-    }
-out:
-    w->pos = pos;
-    return rc;
-}
-
-static const int clOrder[19] = {
-    16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15
-};
-
-/* A dynamic block's header: the code-length code, then the two trees. */
-static int InflateDynamic( BitReader *br, HuffTree *hl, HuffTree *hd,
-                           HuffTree *hcl )
-{
-    unsigned char clLens[19];
-    unsigned char allLens[288 + 32];
-    int           hlit, hdist, hclen, ci, total, idx;
-
-    hlit  = (int)BrRead( br, 5 ) + 257;
-    hdist = (int)BrRead( br, 5 ) + 1;
-    hclen = (int)BrRead( br, 4 ) + 4;
-
-    memset( clLens, 0, sizeof( clLens ) );
-    for ( ci = 0; ci < hclen; ci++ )
-        clLens[clOrder[ci]] = (unsigned char)BrRead( br, 3 );
-    if ( br->eof || BuildHuff( hcl, clLens, 19 ) ) return SZ_ERR_DATA;
-
-    total = hlit + hdist;
-    idx   = 0;
-    while ( idx < total )
-    {
-        int           s = HuffDecode( hcl, br ), rep;
-        unsigned char val;
-
-        if ( s < 0 ) return SZ_ERR_DATA;
-        if ( s < 16 )
-        {
-            allLens[idx++] = (unsigned char)s;
-            continue;
-        }
-        if ( s == 16 )
-        {
-            if ( idx == 0 ) return SZ_ERR_DATA;      /* nothing to repeat */
-            val = allLens[idx - 1];
-            rep = (int)BrRead( br, 2 ) + 3;
-        }
-        else if ( s == 17 )
-        {
-            val = 0;
-            rep = (int)BrRead( br, 3 ) + 3;
-        }
-        else
-        {
-            val = 0;
-            rep = (int)BrRead( br, 7 ) + 11;
-        }
-        if ( br->eof || idx + rep > total ) return SZ_ERR_DATA;
-        while ( rep-- ) allLens[idx++] = val;
-    }
-
-    if ( allLens[256] == 0 ) return SZ_ERR_DATA;     /* no end-of-block code */
-    if ( BuildHuff( hl, allLens, hlit ) ) return SZ_ERR_DATA;
-    if ( BuildHuff( hd, allLens + hlit, hdist ) ) return SZ_ERR_DATA;
-    return SZ_OK;
+    return OutWrite( o, p, n ) ? o->rc : SZ_OK;
 }
 
 static int Inflate( VolFile *in, FILE *out,
@@ -639,64 +255,27 @@ static int Inflate( VolFile *in, FILE *out,
                     uint32_t compSize, uint32_t uncompSize,
                     uint32_t *crcOut, ZipCipher *ciph )
 {
-    uint8_t       *inBuf;
-    unsigned char  llit[288], ldist[32];
-    HuffTree      *hl, *hd, *hcl;
-    BitReader      br;
-    OutBuf         o;
-    InfWin         w;
-    int            rc, bfinal, btype;
+    InfWin    *w     = (InfWin *)malloc( sizeof( InfWin ) );
+    InfTrees  *t     = (InfTrees *)malloc( sizeof( InfTrees ) );
+    uint8_t   *inBuf = (uint8_t *)malloc( BR_INBUF );
+    BitReader  br;
+    OutBuf     o;
+    int        rc = SZ_ERR_MEMORY;
 
     (void)uncompSize;
-    w.win = (uint8_t *)malloc( WSIZE );
-    inBuf = (uint8_t *)malloc( BR_INBUF );
-    hl    = (HuffTree *)malloc( sizeof( HuffTree ) );
-    hd    = (HuffTree *)malloc( sizeof( HuffTree ) );
-    hcl   = (HuffTree *)malloc( sizeof( HuffTree ) );
-    if ( !w.win || !inBuf || !hl || !hd || !hcl ) { rc = SZ_ERR_MEMORY; goto done; }
-    w.pos = 0;
-    w.total = 0;
-
-    o.out = out; o.mem = memSink; o.memPos = 0; o.memCap = memCap;
-    o.buf = NULL; o.len = 0; o.crc = 0; o.rc = SZ_OK;
-    BrInit( &br, in, compSize, ciph, inBuf );
-
-    for ( ;; )
+    if ( w && t && inBuf )
     {
-        bfinal = (int)BrRead( &br, 1 );
-        btype  = (int)BrRead( &br, 2 );
-        if ( br.eof ) { rc = SZ_ERR_DATA; goto done; }
-
-        if ( btype == 0 )
-            rc = InflateStored( &br, &o, &w );
-        else if ( btype == 1 )
-        {
-            StaticLens( llit, ldist );
-            BuildHuff( hl, llit, 288 );
-            BuildHuff( hd, ldist, 32 );
-            rc = InflateCodes( &br, &o, &w, hl, hd );
-        }
-        else if ( btype == 2 )
-        {
-            rc = InflateDynamic( &br, hl, hd, hcl );
-            if ( rc == SZ_OK ) rc = InflateCodes( &br, &o, &w, hl, hd );
-        }
-        else
-            rc = SZ_ERR_DATA;
-        if ( rc ) goto done;
-        if ( bfinal ) break;
+        w->pos = 0;
+        w->total = 0;
+        o.out = out; o.mem = memSink; o.memPos = 0; o.memCap = memCap;
+        o.buf = NULL; o.len = 0; o.crc = Crc32Init(); o.rc = SZ_OK;
+        BrInit( &br, in, compSize, ciph, inBuf );
+        rc = InfStream( &br.b, w, t, 0, InflateSink, &o );
+        if ( rc == SZ_OK ) *crcOut = Crc32Done( o.crc );
     }
-
-    if ( OutWrite( &o, w.win, w.pos ) ) { rc = o.rc; goto done; }
-    *crcOut = o.crc;
-    rc = SZ_OK;
-
-done:
-    if ( w.win ) free( w.win );
-    if ( inBuf ) free( inBuf );
-    if ( hl )    free( hl );
-    if ( hd )    free( hd );
-    if ( hcl )   free( hcl );
+    free( w );
+    free( t );
+    free( inBuf );
     return rc;
 }
 
@@ -708,27 +287,44 @@ done:
  * tree is present (3 trees); with 2 trees literals are raw 8-bit bytes.
  *===========================================================================*/
 typedef struct {
-    unsigned short codeval[256];      /* code (clen bits, MSB-first) per symbol */
+    /* SfDecode reads a tree one of two ways: by a range test a bit, which
+     * needs the runs, or by the scan, which needs each symbol's code.  A tree
+     * never needs both, so the two share their space (and ZipMemNeeded's
+     * figure stays what it was). */
+    union {
+        unsigned short codeval[256];  /* code (clen bits, MSB-first) per symbol */
+        struct {
+            unsigned char  order[256];  /* the symbols by (length, value)       */
+            unsigned short first[17];   /* the lowest code of each length       */
+            unsigned short count[17];   /* how many codes of each length        */
+            unsigned short last[17];    /* where in order[] each length's run ends */
+        } run;
+    } u;
     unsigned char  clen[256];         /* bit length per symbol                  */
-    int            n;
     int            maxlen;
+    short          n;
+    short          ranged;            /* every code fits its length: u.run      */
 } SfTree;
 
 /* Read a run-length-encoded Shannon-Fano tree and derive each symbol's code.
    The code assignment is PKWARE's (APPNOTE): symbols ordered by (length, value),
    codes handed out longest-first with a 1<<(16-len) increment. */
-static int SfLoad( SfTree *t, BitReader *br, int n )
+static int SfLoad( SfTree *t, InfBits *br, int n )
 {
-    int           numbytes, i, sym, run, blen, j, k, lastlen;
-    unsigned char order[256];
-    unsigned long code, incr;
+    int            numbytes, i, sym, run, blen, j, k, lastlen;
+    unsigned char  order[256];
+    unsigned short first[17], count[17], last[17];
+    unsigned long  code, incr;
 
-    t->n = n; t->maxlen = 0;
-    numbytes = (int)BrRead( br, 8 ) + 1;
+    t->n = (short)n; t->maxlen = 0;
+    memset( first, 0, sizeof( first ) );
+    memset( count, 0, sizeof( count ) );
+    memset( last, 0, sizeof( last ) );
+    numbytes = (int)InfRead( br, 8 ) + 1;
     sym = 0;
     for ( i = 0; i < numbytes; i++ )
     {
-        int by = (int)BrRead( br, 8 );
+        int by = (int)InfRead( br, 8 );
         blen = ( by & 0x0F ) + 1;
         run  = ( ( by >> 4 ) & 0x0F ) + 1;
         while ( run-- > 0 )
@@ -754,24 +350,61 @@ static int SfLoad( SfTree *t, BitReader *br, int n )
         int s = order[i];
         code += incr;
         if ( t->clen[s] != lastlen )
-        { lastlen = t->clen[s]; incr = 1UL << ( 16 - lastlen ); }
-        t->codeval[s] = (unsigned short)( code >> ( 16 - t->clen[s] ) );
+        {
+            lastlen = t->clen[s];
+            incr = 1UL << ( 16 - lastlen );
+            first[lastlen] = (unsigned short)( code >> ( 16 - lastlen ) );
+            last[lastlen]  = (unsigned short)i;
+        }
+        count[lastlen]++;
+        t->u.codeval[s] = (unsigned short)( code >> ( 16 - t->clen[s] ) );
+    }
+    /* The last code handed out is the highest.  Under 1 << 16 (always, for a
+     * tree PKZIP wrote) no code was cut to fit its unsigned short and none
+     * runs past its length, so the codes of each length are exactly the run
+     * first .. first + count - 1, and the runs take the codes' place.  Past
+     * it the scan stays, with its own way of settling a code two symbols
+     * share. */
+    t->ranged = (short)( code < 0x10000UL );
+    if ( t->ranged )
+    {
+        memcpy( t->u.run.order, order, (size_t)n );
+        memcpy( t->u.run.first, first, sizeof( first ) );
+        memcpy( t->u.run.count, count, sizeof( count ) );
+        memcpy( t->u.run.last, last, sizeof( last ) );
     }
     return 0;
 }
 
-static int SfDecode( SfTree *t, BitReader *br )
+static int SfDecode( SfTree *t, InfBits *br )
 {
     unsigned long acc = 0;
     int nbits = 0, i;
+
+    if ( t->ranged )
+    {
+        while ( nbits < t->maxlen )
+        {
+            unsigned bit = (unsigned)InfRead( br, 1 );
+            if ( br->eof ) return -1;
+            acc = ( acc << 1 ) | bit;
+            nbits++;
+            if ( acc - t->u.run.first[nbits] < t->u.run.count[nbits] )
+            {
+                return t->u.run.order[ t->u.run.last[nbits] -
+                                       (int)( acc - t->u.run.first[nbits] ) ];
+            }
+        }
+        return -1;
+    }
     while ( nbits < t->maxlen )
     {
-        unsigned bit = (unsigned)BrRead( br, 1 );
+        unsigned bit = (unsigned)InfRead( br, 1 );
         if ( br->eof ) return -1;
         acc = ( acc << 1 ) | bit;            /* codes assembled MSB-first */
         nbits++;
         for ( i = 0; i < t->n; i++ )
-            if ( t->clen[i] == nbits && t->codeval[i] == acc )
+            if ( t->clen[i] == nbits && t->u.codeval[i] == acc )
                 return i;
     }
     return -1;
@@ -811,27 +444,27 @@ static int Explode( VolFile *in, FILE *out,
     memset( window, 0, WSIZE );
 
     o.out = out; o.mem = memSink; o.memPos = 0; o.memCap = memCap;
-    o.len = 0; o.crc = 0; o.rc = SZ_OK;
+    o.len = 0; o.crc = Crc32Init(); o.rc = SZ_OK;
     BrInit( &br, in, compSize, ciph, inBuf );
 
-    if ( threeTrees && SfLoad( litT, &br, 256 ) ) { rc = SZ_ERR_DATA; goto edone; }
-    if ( SfLoad( lenT,  &br, 64 ) )               { rc = SZ_ERR_DATA; goto edone; }
-    if ( SfLoad( distT, &br, 64 ) )               { rc = SZ_ERR_DATA; goto edone; }
+    if ( threeTrees && SfLoad( litT, &br.b, 256 ) ) { rc = SZ_ERR_DATA; goto edone; }
+    if ( SfLoad( lenT,  &br.b, 64 ) )               { rc = SZ_ERR_DATA; goto edone; }
+    if ( SfLoad( distT, &br.b, 64 ) )               { rc = SZ_ERR_DATA; goto edone; }
 
     while ( produced < uncompSize )
     {
-        int bit = (int)BrRead( &br, 1 );
-        if ( br.eof ) { rc = SZ_ERR_DATA; goto edone; }
+        int bit = (int)InfRead( &br.b, 1 );
+        if ( br.b.eof ) { rc = SZ_ERR_DATA; goto edone; }
         if ( bit )                               /* literal */
         {
             int lit;
             if ( threeTrees )
             {
-                lit = SfDecode( litT, &br );
+                lit = SfDecode( litT, &br.b );
                 if ( lit < 0 ) { rc = SZ_ERR_DATA; goto edone; }
             }
             else
-                lit = (int)BrRead( &br, 8 );
+                lit = (int)InfRead( &br.b, 8 );
             window[wpos] = (uint8_t)lit;
             wpos = ( wpos + 1 ) & WSIZE_MASK;
             if ( OutByte( &o, (uint8_t)lit ) ) { rc = o.rc; goto edone; }
@@ -839,9 +472,9 @@ static int Explode( VolFile *in, FILE *out,
         }
         else                                     /* (length, distance) match */
         {
-            unsigned long dlow = BrRead( &br, (unsigned)distLow );
-            int           dhigh = SfDecode( distT, &br );
-            int           len   = SfDecode( lenT, &br );
+            unsigned long dlow = InfRead( &br.b, (unsigned)distLow );
+            int           dhigh = SfDecode( distT, &br.b );
+            int           len   = SfDecode( lenT, &br.b );
             unsigned long dist;
             int           n;
 
@@ -849,7 +482,7 @@ static int Explode( VolFile *in, FILE *out,
             dist = ( ( (unsigned long)dhigh ) << distLow ) | dlow;
             dist += 1;
             n = len;
-            if ( n == 63 ) n += (int)BrRead( &br, 8 );
+            if ( n == 63 ) n += (int)InfRead( &br.b, 8 );
             n += minMatch;
             while ( n-- > 0 && produced < uncompSize )
             {
@@ -864,7 +497,7 @@ static int Explode( VolFile *in, FILE *out,
     }
 
     if ( OutFlush( &o ) ) { rc = o.rc; goto edone; }
-    *crcOut = o.crc;
+    *crcOut = Crc32Done( o.crc );
 
 edone:
     if ( window ) free( window );
@@ -936,7 +569,9 @@ static void ZipReadComment( ZipArchive *z, long eocdPos, uint16_t len )
  * is the window.  The trees - about 1.6 KB each for Inflate's, with their
  * lookup tables - are counted here rather than waved away, since on the
  * machines this matters a few KB is a real fraction.  The sum covers either
- * decompressor; each needs less.
+ * decompressor; each needs less.  (Inflate, now in INFLATE.C, keeps four
+ * trees, the fixed pair built once per entry: 43,400 bytes in all, still
+ * under the sum, which is left as it was.)
  *
  * z MAY BE NULL, and that is load-bearing rather than mere tolerance:
  * ArcMemStartupOk asks this function what the cheapest possible extraction
@@ -946,7 +581,7 @@ static void ZipReadComment( ZipArchive *z, long eocdPos, uint16_t len )
  *-------------------------------------------------------------------------- */
 uint32_t ZipMemNeeded( ZipArchive *z )
 {
-    uint32_t trees = (uint32_t)( sizeof( HuffTree ) * 3 + sizeof( SfTree ) * 3 );
+    uint32_t trees = (uint32_t)( sizeof( InfHuff ) * 3 + sizeof( SfTree ) * 3 );
 
     (void)z;
     return (uint32_t)WSIZE + (uint32_t)BR_INBUF + (uint32_t)OBUF_SIZE + trees;
@@ -978,7 +613,7 @@ static int ZipAllocTables( ZipArchive *z, unsigned n )
  * Called with the file positioned at the first byte of the entry's data (just
  * past the local header).  On success the file sits at the first byte of
  * COMPRESSED data - the encryption header or salt having been consumed - and
- * *dataLen is the compressed length with the encryption overhead removed.
+ * ciph->dataLen is the compressed length with the encryption overhead removed.
  * That subtraction matters: compSize in the directory counts the salt, the
  * password verifier and the authentication tag, none of which are compressed
  * data, and handing the unadjusted figure to the decompressor makes it read
@@ -988,14 +623,13 @@ static int ZipAllocTables( ZipArchive *z, unsigned n )
  * the signal for the front end to prompt - and SZ_ERR_BADPASS when one is set
  * and demonstrably wrong.
  *--------------------------------------------------------------------------*/
-static int CiphBegin( ZipArchive *z, int idx, ZipCipher *ciph,
-                      uint32_t *dataLen )
+static int CiphBegin( ZipArchive *z, int idx, ZipCipher *ciph )
 {
     ZipEntry *e = &z->entries[idx];
 
     memset( ciph, 0, sizeof( *ciph ) );
     ciph->kind = CIPH_NONE;
-    *dataLen   = z->compSize[idx];
+    ciph->dataLen = z->compSize[idx];
 
     if ( !( z->flags[idx] & FLAG_ENCRYPTED ) )
         return SZ_OK;
@@ -1014,7 +648,7 @@ static int CiphBegin( ZipArchive *z, int idx, ZipCipher *ciph,
             return SZ_ERR_FORMAT;
 
         overhead = (uint32_t)saltLen + AES_PWVER_LEN + AES_AUTH_LEN;
-        if ( *dataLen < overhead )
+        if ( ciph->dataLen < overhead )
             return SZ_ERR_FORMAT;
 
         if ( VolRead( salt, 1, saltLen, z->fp ) != (size_t)saltLen )
@@ -1037,14 +671,14 @@ static int CiphBegin( ZipArchive *z, int idx, ZipCipher *ciph,
             return rc;
         HmacSha1Init( &ciph->mac, macKey, keyBytes );
         ciph->kind = CIPH_AES;
-        *dataLen  -= overhead;
+        ciph->dataLen -= overhead;
         return SZ_OK;
     }
 
     {
         uint8_t hdr[ ZC_HDR_LEN ];
 
-        if ( *dataLen < ZC_HDR_LEN )
+        if ( ciph->dataLen < ZC_HDR_LEN )
             return SZ_ERR_FORMAT;
         if ( VolRead( hdr, 1, ZC_HDR_LEN, z->fp ) != ZC_HDR_LEN )
             return SZ_ERR_READ;
@@ -1056,7 +690,7 @@ static int CiphBegin( ZipArchive *z, int idx, ZipCipher *ciph,
             return SZ_ERR_BADPASS;
 
         ciph->kind = CIPH_ZC;
-        *dataLen  -= ZC_HDR_LEN;
+        ciph->dataLen -= ZC_HDR_LEN;
     }
     return SZ_OK;
 }
@@ -1081,9 +715,10 @@ static int CiphBegin( ZipArchive *z, int idx, ZipCipher *ciph,
  * explanation is a damaged archive, and telling the user to retype a correct
  * password would send them the wrong way.
  *--------------------------------------------------------------------------*/
-static int CiphFinish( ZipArchive *z, ZipCipher *ciph,
-                       long dataStart, uint32_t dataLen )
+static int CiphFinish( ZipArchive *z, ZipCipher *ciph )
 {
+    long     dataStart = ciph->dataStart;
+    uint32_t dataLen   = ciph->dataLen;
     uint8_t tag[20], want[ AES_AUTH_LEN ], buf[512];
 
     if ( ciph->kind != CIPH_AES )
@@ -1115,53 +750,6 @@ static int CiphFinish( ZipArchive *z, ZipCipher *ciph,
     if ( memcmp( tag, want, AES_AUTH_LEN ) != 0 )
         return SZ_ERR_CRC;
     return SZ_OK;
-}
-
-/*---- Path helpers -------------------------------------------------------- */
-
-/* Create every directory component of 'path' (back-slash separated).  If
- * includeLast, also create the final component as a directory. */
-static void MakeDirs( const char *path, int includeLast )
-{
-    char  buf[SZ_MAX_NAME * 2];
-    char *p;
-
-    lstrcpyn( buf, path, sizeof( buf ) );
-    p = buf;
-    if ( p[0] && p[1] == ':' ) p += 2;     /* skip drive   */
-    if ( *p == '\\' ) p++;                 /* skip root    */
-
-    for ( ; *p; p++ )
-        if ( *p == '\\' )
-        {
-            *p = '\0';
-            _mkdir( buf );
-            *p = '\\';
-        }
-    if ( includeLast )
-        _mkdir( buf );
-}
-
-/* Build destDir\name, with the name made filesystem-safe (invalid characters,
- * device names, 8.3 truncation on DOS/Win32s - see ArcFsName in ARCFILE.C). */
-static void BuildOut( char *dst, int dstSize,
-                      const char *destDir, const char *name, int isDir )
-{
-    char        fsname[SZ_MAX_NAME];
-    const char *s = fsname;
-    int         n = 0;
-
-    ArcFsName( fsname, sizeof( fsname ), name, isDir );
-    if ( destDir && destDir[0] )
-    {
-        while ( destDir[n] && n < dstSize - 2 ) { dst[n] = destDir[n]; n++; }
-        /* '/' counts as an already-present separator too: "C:/" is the root
-         * of C: spelt the other way round, and doubling it would build a path
-         * DOS cannot open (see BuildPath in SZARC.C). */
-        if ( n > 0 && dst[n-1] != '\\' && dst[n-1] != '/' ) dst[n++] = '\\';
-    }
-    while ( *s && n < dstSize - 1 ) dst[n++] = *s++;
-    dst[n] = '\0';
 }
 
 /*---- End-of-central-directory scan --------------------------------------- */
@@ -1427,25 +1015,99 @@ const ZipEntry *ZipGetEntry( ZipArchive *z, int index )
     return &z->entries[index];
 }
 
+/*---- An entry's data ------------------------------------------------------
+ * The steps every reader of an entry takes.  ZipOpenData: the method test,
+ * then the local header, which repeats the name and extra fields (they can
+ * differ from the central directory's copy, so it is skipped by its own
+ * lengths), then the decryption - set up BEFORE any output file is made, so
+ * that a missing or wrong password leaves no zero-length file behind.
+ * ZipDecode: the data to a file, to memory (a .imz image) or nowhere
+ * (testing), with its CRC.  ZipVerify: the AES tag, then the CRC. */
+static int ZipOpenData( ZipArchive *z, int idx, ZipCipher *ciph )
+{
+    LocalHdr lh;
+    int      rc;
+
+    if ( z->method[idx] != METHOD_STORE &&
+         z->method[idx] != METHOD_DEFLATE &&
+         z->method[idx] != METHOD_IMPLODE )               return SZ_ERR_UNSUPPORTED;
+    if ( VolSeek( z->fp, z->localOffset[idx] + z->bias, SEEK_SET ) != 0 )
+        return SZ_ERR_READ;
+    if ( VolRead( &lh, sizeof( LocalHdr ), 1, z->fp ) != 1 )
+        return SZ_ERR_READ;
+    if ( lh.sig != SIG_LOCAL )
+        return SZ_ERR_FORMAT;
+    if ( VolSeek( z->fp, (long)lh.fnLen + (long)lh.extraLen, SEEK_CUR ) != 0 )
+        return SZ_ERR_READ;
+    rc = CiphBegin( z, idx, ciph );
+    if ( rc == SZ_OK ) ciph->dataStart = VolTell( z->fp );
+    return rc;
+}
+
+static int ZipDecode( ZipArchive *z, int idx, FILE *out, uint8_t *mem,
+                      ZipCipher *ciph, uint32_t *crcOut )
+{
+    uint32_t     size = z->entries[idx].size, pos, crc;
+    uint8_t      spare[512], *block;
+    unsigned int most;
+    int          rc = SZ_OK;
+
+    if ( z->method[idx] == METHOD_IMPLODE )
+        return Explode( z->fp, out, mem, size, ciph->dataLen, size,
+                        z->flags[idx], crcOut, ciph );
+    if ( z->method[idx] == METHOD_DEFLATE )
+        return Inflate( z->fp, out, mem, size, ciph->dataLen, size, crcOut,
+                        ciph );
+
+    /* Stored.  Into memory it is read in place; to a file 32K at a time, a
+     * block that big going straight between the files and this buffer, past
+     * the FILE buffers - 512 from the stack when there is no memory for it. */
+    block = mem ? NULL : (uint8_t *)malloc( WSIZE );
+    most  = ( mem || block ) ? WSIZE : (unsigned int)sizeof( spare );
+    crc   = Crc32Init();
+    for ( pos = 0; pos < size; )
+    {
+        unsigned int n = ( size - pos > most ) ? most
+                                               : (unsigned int)( size - pos );
+        uint8_t     *p = mem ? mem + pos : block ? block : spare;
+
+        if ( VolRead( p, 1, n, z->fp ) != n ) { rc = SZ_ERR_READ;  break; }
+        CiphDecrypt( ciph, p, n );
+        crc = Crc32Update( crc, p, n );
+        if ( out && fwrite( p, 1, n, out ) != n ) { rc = SZ_ERR_WRITE; break; }
+        pos += n;
+    }
+    free( block );
+    *crcOut = Crc32Done( crc );
+    return rc;
+}
+
+/* AE-2 does not store a CRC - the field is written as zero - so checking it
+ * would fail every correct AE-2 entry.  The authentication tag that
+ * CiphFinish verifies is the integrity check for those. */
+static int ZipVerify( ZipArchive *z, int idx, ZipCipher *ciph, uint32_t crc )
+{
+    int rc = CiphFinish( z, ciph );
+
+    if ( rc == SZ_OK && z->aesVer[idx] != 2 && crc != z->entries[idx].crc )
+        rc = SZ_ERR_CRC;
+    return rc;
+}
+
 /*---- Extract one entry by index ------------------------------------------ */
 static int ZipExtractIndex( ZipArchive *z, int idx, const char *destDir )
 {
-    ZipEntry     *e = &z->entries[idx];
-    LocalHdr      lh;
-    char          outPath[SZ_MAX_NAME * 4];
-    FILE         *out;
-    uint32_t      crc, remain, wrote;
-    unsigned int  toRead;
-    uint8_t       buf[512];
-    int           rc;
-    ZipCipher     ciph;
-    uint32_t      dataLen;
-    long          dataStart;
+    ZipEntry *e = &z->entries[idx];
+    char      outPath[SZ_MAX_NAME * 4];
+    FILE     *out = NULL;
+    uint32_t  crc;
+    int       rc;
+    ZipCipher ciph;
 
     /* destDir == NULL means "test only": decode + CRC-check but write nothing. */
     if ( destDir )
     {
-        BuildOut( outPath, sizeof( outPath ), destDir, e->name, e->isDir );
+        ArcBuildOut( outPath, sizeof( outPath ), destDir, e->name, e->isDir );
         /* The name may have produced nothing to create - an entry that is
          * just "." - or the user may have skipped or cancelled at the 8.3
          * prompt.  See ArcNameVerdict in ARCDEFS.H. */
@@ -1457,7 +1119,7 @@ static int ZipExtractIndex( ZipArchive *z, int idx, const char *destDir )
     {
         if ( destDir && !ArcFlattenPaths() )
         {
-            MakeDirs( outPath, 1 );
+            ArcMakeDirs( outPath, 1 );
             if ( e->dosAttr ) SetFileDosAttr( outPath, e->attrib, 1 );
         }
         return SZ_OK;
@@ -1465,74 +1127,20 @@ static int ZipExtractIndex( ZipArchive *z, int idx, const char *destDir )
     if ( destDir && !ArcWantWrite( outPath ) )
         return SZ_OK;                  /* exists and the user chose to keep it */
 
-    if ( z->method[idx] != METHOD_STORE &&
-         z->method[idx] != METHOD_DEFLATE &&
-         z->method[idx] != METHOD_IMPLODE )               return SZ_ERR_UNSUPPORTED;
-
-    /* The local header repeats the name/extra fields; read it to find where
-     * the compressed data actually starts (extra fields can differ from the
-     * central directory copy). */
-    if ( VolSeek( z->fp, z->localOffset[idx] + z->bias, SEEK_SET ) != 0 )
-        return SZ_ERR_READ;
-    if ( VolRead( &lh, sizeof( LocalHdr ), 1, z->fp ) != 1 )
-        return SZ_ERR_READ;
-    if ( lh.sig != SIG_LOCAL )
-        return SZ_ERR_FORMAT;
-    if ( VolSeek( z->fp, (long)lh.fnLen + (long)lh.extraLen, SEEK_CUR ) != 0 )
-        return SZ_ERR_READ;
-
-    /* Decryption is set up BEFORE the output file is created, so that a
-     * missing or wrong password leaves no zero-length file behind. */
-    rc = CiphBegin( z, idx, &ciph, &dataLen );
+    rc = ZipOpenData( z, idx, &ciph );
     if ( rc != SZ_OK ) return rc;
-    dataStart = VolTell( z->fp );
 
     if ( destDir )
     {
-        MakeDirs( outPath, 0 );
+        ArcMakeDirs( outPath, 0 );
         out = fopen( outPath, "wb" );
         if ( !out ) return SZ_ERR_WRITE;
     }
-    else
-        out = NULL;
 
-    rc  = SZ_OK;
-    crc = 0;
-    if ( z->method[idx] == METHOD_STORE )
-    {
-        remain = e->size;
-        wrote  = 0;
-        while ( remain > 0 )
-        {
-            toRead = ( remain > 512UL ) ? 512U : (unsigned int)remain;
-            if ( VolRead( buf, 1, toRead, z->fp ) != toRead ) { rc = SZ_ERR_READ;  break; }
-            CiphDecrypt( &ciph, buf, toRead );
-            crc = UpdateCrc( crc, buf, toRead );
-            if ( out && fwrite( buf, 1, toRead, out ) != toRead ) { rc = SZ_ERR_WRITE; break; }
-            remain -= toRead;
-            wrote  += toRead;
-        }
-    }
-    else if ( z->method[idx] == METHOD_IMPLODE )
-    {
-        rc = Explode( z->fp, out, NULL, 0, dataLen, e->size,
-                      z->flags[idx], &crc, &ciph );
-    }
-    else
-    {
-        rc = Inflate( z->fp, out, NULL, 0, dataLen, e->size, &crc, &ciph );
-    }
-
-    if ( out ) fclose( out );
-
+    rc = ZipDecode( z, idx, out, NULL, &ciph, &crc );
+    if ( out && fclose( out ) != 0 && rc == SZ_OK ) rc = SZ_ERR_WRITE;
     if ( rc == SZ_OK )
-        rc = CiphFinish( z, &ciph, dataStart, dataLen );
-
-    /* AE-2 does not store a CRC - the field is written as zero - so checking
-     * it would fail every correct AE-2 entry.  The authentication tag that
-     * CiphFinish just verified is the integrity check for those. */
-    if ( rc == SZ_OK && z->aesVer[idx] != 2 && crc != e->crc )
-        rc = SZ_ERR_CRC;
+        rc = ZipVerify( z, idx, &ciph, crc );
     if ( rc == SZ_OK )
     {
         if ( destDir )
@@ -1550,14 +1158,11 @@ static int ZipExtractIndex( ZipArchive *z, int idx, const char *destDir )
 int ZipExtractToMemory( ZipArchive *z, int index,
                         uint8_t **outBuf, uint32_t *outLen )
 {
-    ZipEntry     *e;
-    LocalHdr      lh;
-    uint8_t      *buf;
-    uint32_t      crc = 0;
-    int           rc;
-    ZipCipher     ciph;
-    uint32_t      dataLen;
-    long          dataStart;
+    ZipEntry *e;
+    uint8_t  *buf;
+    uint32_t  crc = 0;
+    int       rc;
+    ZipCipher ciph;
 
     *outBuf = NULL;
     *outLen = 0;
@@ -1565,74 +1170,31 @@ int ZipExtractToMemory( ZipArchive *z, int index,
 
     e = &z->entries[index];
     if ( e->isDir )                                       return SZ_ERR_FORMAT;
-    if ( z->method[index] != METHOD_STORE &&
-         z->method[index] != METHOD_DEFLATE &&
-         z->method[index] != METHOD_IMPLODE )             return SZ_ERR_UNSUPPORTED;
-
-    if ( VolSeek( z->fp, z->localOffset[index] + z->bias, SEEK_SET ) != 0 )
-        return SZ_ERR_READ;
-    if ( VolRead( &lh, sizeof( LocalHdr ), 1, z->fp ) != 1 )
-        return SZ_ERR_READ;
-    if ( lh.sig != SIG_LOCAL )
-        return SZ_ERR_FORMAT;
-    if ( VolSeek( z->fp, (long)lh.fnLen + (long)lh.extraLen, SEEK_CUR ) != 0 )
-        return SZ_ERR_READ;
-
-    rc = CiphBegin( z, index, &ciph, &dataLen );
+    rc = ZipOpenData( z, index, &ciph );
     if ( rc != SZ_OK ) return rc;
-    dataStart = VolTell( z->fp );
 
     buf = (uint8_t *)malloc( e->size ? e->size : 1 );
     if ( !buf ) return SZ_ERR_MEMORY;
 
-    if ( z->method[index] == METHOD_STORE )
-    {
-        if ( e->size && VolRead( buf, 1, e->size, z->fp ) != e->size )
-        { free( buf ); return SZ_ERR_READ; }
-        CiphDecrypt( &ciph, buf, e->size );
-        crc = UpdateCrc( 0, buf, e->size );
-        rc  = SZ_OK;
-    }
-    else if ( z->method[index] == METHOD_IMPLODE )
-    {
-        rc = Explode( z->fp, NULL, buf, e->size,
-                      dataLen, e->size, z->flags[index], &crc, &ciph );
-        if ( rc != SZ_OK ) { free( buf ); return rc; }
-    }
-    else
-    {
-        rc = Inflate( z->fp, NULL, buf, e->size,
-                      dataLen, e->size, &crc, &ciph );
-        if ( rc != SZ_OK ) { free( buf ); return rc; }
-    }
-
-    rc = CiphFinish( z, &ciph, dataStart, dataLen );
+    rc = ZipDecode( z, index, NULL, buf, &ciph, &crc );
+    if ( rc == SZ_OK )
+        rc = ZipVerify( z, index, &ciph, crc );
     if ( rc != SZ_OK ) { free( buf ); return rc; }
-
-    if ( z->aesVer[index] != 2 && crc != e->crc )
-    { free( buf ); return SZ_ERR_CRC; }
 
     *outBuf = buf;
     *outLen = e->size;
     return SZ_OK;
 }
 
+/* Every entry is ZipExtractItems over a NULL list. */
 int ZipExtractAll( ZipArchive *z, const char *destDir,
                    SzProgress prog, void *user )
 {
-    int i, rc;
-    if ( !z ) return SZ_ERR_FORMAT;
-    for ( i = 0; i < z->numEntries; i++ )
-    {
-        if ( !z->entries[i].name[0] ) continue;
-        if ( prog && !prog( user, i, z->numEntries, z->entries[i].name ) )
-            return SZ_ERR_CANCEL;
-        rc = ZipExtractIndex( z, i, destDir );
-        if ( rc ) return rc;
-    }
-    return SZ_OK;
+    return ZipExtractItems( z, NULL, z ? z->numEntries : 0, destDir,
+                            prog, user );
 }
 
+/* The entries listed, or every entry when indices is NULL. */
 int ZipExtractItems( ZipArchive *z, const int *indices, int count,
                      const char *destDir, SzProgress prog, void *user )
 {
@@ -1640,7 +1202,7 @@ int ZipExtractItems( ZipArchive *z, const int *indices, int count,
     if ( !z ) return SZ_ERR_FORMAT;
     for ( k = 0; k < count; k++ )
     {
-        idx = indices[k];
+        idx = indices ? indices[k] : k;
         if ( idx < 0 || idx >= z->numEntries ) continue;
         if ( !z->entries[idx].name[0] ) continue;
         if ( prog && !prog( user, idx, z->numEntries, z->entries[idx].name ) )
@@ -1741,14 +1303,6 @@ static int SpanCmp( const void *pa, const void *pb )
     return sa->idx - sb->idx;
 }
 
-static void ZPut16( uint8_t *p, uint32_t v ) { p[0] = (uint8_t)v; p[1] = (uint8_t)( v >> 8 ); }
-static void ZPut32( uint8_t *p, uint32_t v )
-{
-    ZPut16( p, v & 0xFFFFUL );
-    ZPut16( p + 2, v >> 16 );
-}
-static uint32_t ZGet16( const uint8_t *p ) { return (uint32_t)p[0] | ( (uint32_t)p[1] << 8 ); }
-static uint32_t ZGet32( const uint8_t *p ) { return ZGet16( p ) | ( ZGet16( p + 2 ) << 16 ); }
 
 typedef struct {
     ArcCompProgress prog;
@@ -1829,12 +1383,12 @@ int ZipDeleteWrite( ZipArchive *z, const uint8_t *del, FILE *out,
     {
         uint32_t recLen;
 
-        if ( er.dirSize - pos < 46 || ZGet32( cdir + pos ) != SIG_CENT ) goto done;
-        recLen = 46 + ZGet16( cdir + pos + 28 ) + ZGet16( cdir + pos + 30 ) +
-                 ZGet16( cdir + pos + 32 );
+        if ( er.dirSize - pos < 46 || ArcGet32( cdir + pos ) != SIG_CENT ) goto done;
+        recLen = 46 + ArcGet16( cdir + pos + 28 ) + ArcGet16( cdir + pos + 30 ) +
+                 ArcGet16( cdir + pos + 32 );
         if ( recLen > er.dirSize - pos ) goto done;
         recPos[i]    = pos;
-        spans[i].off = (long)ZGet32( cdir + pos + 42 );
+        spans[i].off = (long)ArcGet32( cdir + pos + 42 );
         spans[i].idx = i;
         pos += recLen;
     }
@@ -1882,23 +1436,23 @@ int ZipDeleteWrite( ZipArchive *z, const uint8_t *del, FILE *out,
     for ( i = 0; i < n; i++ )
     {
         uint8_t *rec = cdir + recPos[i];
-        uint32_t recLen = 46 + ZGet16( rec + 28 ) + ZGet16( rec + 30 ) +
-                        ZGet16( rec + 32 );
+        uint32_t recLen = 46 + ArcGet16( rec + 28 ) + ArcGet16( rec + 30 ) +
+                        ArcGet16( rec + 32 );
 
         if ( del[i] ) continue;
-        ZPut32( rec + 42, (uint32_t)newOff[i] );
+        ArcPut32( rec + 42, (uint32_t)newOff[i] );
         if ( fwrite( rec, 1, (size_t)recLen, out ) != (size_t)recLen ) goto done;
         cdOutSize += recLen;
     }
 
     /* And the end record, with the comment the archive already had. */
     memset( eocd, 0, sizeof( eocd ) );
-    ZPut32( eocd, SIG_END );
-    ZPut16( eocd + 8, (uint32_t)kept );
-    ZPut16( eocd + 10, (uint32_t)kept );
-    ZPut32( eocd + 12, cdOutSize );
-    ZPut32( eocd + 16, (uint32_t)( outPos - z->bias ) );
-    ZPut16( eocd + 20, er.commentLen );
+    ArcPut32( eocd, SIG_END );
+    ArcPut16( eocd + 8, (uint32_t)kept );
+    ArcPut16( eocd + 10, (uint32_t)kept );
+    ArcPut32( eocd + 12, cdOutSize );
+    ArcPut32( eocd + 16, (uint32_t)( outPos - z->bias ) );
+    ArcPut16( eocd + 20, er.commentLen );
     if ( fwrite( eocd, 1, sizeof( eocd ), out ) != sizeof( eocd ) ) goto done;
     rc = SZ_OK;
     if ( er.commentLen )

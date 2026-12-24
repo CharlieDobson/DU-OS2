@@ -71,11 +71,4 @@ char *NumFmtDigits( const char *digits, char *buf );
 char *NumFmtD( double v, char *buf );
 #endif
 
-/* As NumFmt, but right-aligned in a field 'width' wide, space-padded on the
- * left.  A number too wide for the field is NOT truncated - it is returned
- * in full and the column grows, because a wrong size is worse than a ragged
- * column.  buf must have room for width+1 bytes, or NUM_FMT_MAX, whichever
- * is larger. */
-char *NumFmtRight( uint32_t v, char *buf, int width );
-
 #endif /* NUMFMT_H */

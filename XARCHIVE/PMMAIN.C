@@ -3117,10 +3117,6 @@ MRESULT EXPENTRY ClientWndProc( HWND hwnd, ULONG msg, MPARAM mp1, MPARAM mp2 )
             WinDlgBox( HWND_DESKTOP, hwnd, AboutDlgProc, NULLHANDLE,
                        IDD_ABOUT, NULL );
             break;
-        case IDM_HELP_SUPPORT:      /* OK-only, so About's procedure serves */
-            WinDlgBox( HWND_DESKTOP, hwnd, AboutDlgProc, NULLHANDLE,
-                       IDD_SUPPORT, NULL );
-            break;
         }
         return (MRESULT)FALSE;
 
