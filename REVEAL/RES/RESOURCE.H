@@ -35,7 +35,6 @@
 
 /* dialogs */
 #define IDD_ABOUT                       400
-#define IDD_SUPPORT                     401
 
 /* child windows */
 #define IDC_STATIC                      -1
@@ -54,7 +53,6 @@
 #define IDM_VIEW_REFRESH                40010
 #define IDM_VIEW_BENCHMARK              40011
 #define IDM_HELP_ABOUT                  40020
-#define IDM_HELP_SUPPORT                40021
 
 /* One command per category, IDM_VIEW_FIRST + reveal_category_t.  The File
    menu in REVEAL.RC spells these out as numbers, in category order. */

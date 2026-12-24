@@ -1,6 +1,6 @@
 Open Watcom Linker Version 1.9
 Portions Copyright (c) 1985-2002 Sybase, Inc. All Rights Reserved.
-Created on:       26/12/12 21:28:15
+Created on:       26/12/22 17:36:39
 Executable Image: EXPLORER.EXE
 creating an OS/2 32-bit Presentation Manager executable
 
@@ -24,7 +24,7 @@ Segment                Class          Group          Address         Size
 =======                =====          =====          =======         ====
 
 BEGTEXT                CODE           AUTO           0001:00000000   00000007
-_TEXT                  CODE           AUTO           0001:00000010   00012fe1
+_TEXT                  CODE           AUTO           0001:00000010   00012fc1
 _NULL                  BEGDATA        DGROUP         0002:00000000   00000004
 _AFTERNULL             BEGDATA        DGROUP         0002:00000004   00000000
 CONST                  DATA           DGROUP         0002:00000004   0000101c
@@ -78,119 +78,119 @@ Module: PMMAIN.obj(S:\CPP\DU-OS2\EXPLORER\PMMAIN.CPP)
 0001:00000070+ long unsigned near IsDriveReady( char )
 0001:00000370  void near NavigateTo( long unsigned, char const near * )
 0001:00000730+ void near * near ClientWndProc( long unsigned, long unsigned, void near *, void near * )
-0001:00002aa0+ void near * near AboutDlgProc( long unsigned, long unsigned, void near *, void near * )
-0001:00002ae0  main_
+0001:00002a80+ void near * near AboutDlgProc( long unsigned, long unsigned, void near *, void near * )
+0001:00002ac0  main_
 Module: DRIVES.obj(S:\CPP\DU-OS2\EXPLORER\DRIVES.CPP)
-0001:00002f60  int near EnumDrives()
-0001:00003220  int near GetDriveCount()
-0001:00003230  _DRIVEINFO near * near GetDriveInfo( int )
-0001:00003250  _DRIVEINFO near * near FindDriveInfo( char )
-0001:000032a0  void near PopulatePathCombo( long unsigned )
+0001:00002f40  int near EnumDrives()
+0001:00003200  int near GetDriveCount()
+0001:00003210  _DRIVEINFO near * near GetDriveInfo( int )
+0001:00003230  _DRIVEINFO near * near FindDriveInfo( char )
+0001:00003280  void near PopulatePathCombo( long unsigned )
 Module: DIRVIEW.obj(S:\CPP\DU-OS2\EXPLORER\DIRVIEW.CPP)
-0001:00003330  void near FreeFileIcons()
-0001:00003380  int near EnumDirectory( char const near *, long unsigned )
-0001:00003880  int near GetFileCount()
-0001:00003890  long unsigned near GetDirListGen()
-0001:000038a0  _FILEITEM near * near GetFileItem( int )
+0001:00003310  void near FreeFileIcons()
+0001:00003360  int near EnumDirectory( char const near *, long unsigned )
+0001:00003860  int near GetFileCount()
+0001:00003870  long unsigned near GetDirListGen()
+0001:00003880  _FILEITEM near * near GetFileItem( int )
 Module: PAINT.obj(S:\CPP\DU-OS2\EXPLORER\PAINT.CPP)
 0002:0008dde8  long unsigned near hwndVScroll
 0002:0008ddec  long unsigned near hwndHScroll
-0001:00003920  void near FreeViewBitmaps()
-0001:00003960  void near LoadViewBitmaps( int )
-0001:00003cd0  void near ContentRect( long unsigned, _RECTL near * )
-0001:00003d60* void near CellRect( _RECTL const near *, long, long, long, long, _RECTL near * )
-0001:00003da0* void near PointToLogical( _RECTL const near *, long, long, long near *, long near * )
-0001:00003dd0  long near GetViewCellHeight()
-0001:00003e40  int near GetViewColumns( long unsigned )
-0001:00003e80  void near CalcContentSize( long, long near *, long near * )
-0001:00003f10  long near ScrollScaleY()
-0001:00003f20  long near ScrollScaleX()
-0001:00003f30  void near UpdateScrollBars( long unsigned )
-0001:00004120  void near EnsureItemVisible( long unsigned, int )
-0001:00004740  int near HitTestDrive( long unsigned, long, long )
-0001:00004760  int near HitTestFile( long unsigned, long, long )
-0001:00004780  void near DrawDrives( long unsigned, _RECTL const near * )
-0001:00004bf0  void near DrawFiles( long unsigned, _RECTL const near * )
+0001:00003900  void near FreeViewBitmaps()
+0001:00003940  void near LoadViewBitmaps( int )
+0001:00003cb0  void near ContentRect( long unsigned, _RECTL near * )
+0001:00003d40* void near CellRect( _RECTL const near *, long, long, long, long, _RECTL near * )
+0001:00003d80* void near PointToLogical( _RECTL const near *, long, long, long near *, long near * )
+0001:00003db0  long near GetViewCellHeight()
+0001:00003e20  int near GetViewColumns( long unsigned )
+0001:00003e60  void near CalcContentSize( long, long near *, long near * )
+0001:00003ef0  long near ScrollScaleY()
+0001:00003f00  long near ScrollScaleX()
+0001:00003f10  void near UpdateScrollBars( long unsigned )
+0001:00004100  void near EnsureItemVisible( long unsigned, int )
+0001:00004720  int near HitTestDrive( long unsigned, long, long )
+0001:00004740  int near HitTestFile( long unsigned, long, long )
+0001:00004760  void near DrawDrives( long unsigned, _RECTL const near * )
+0001:00004bd0  void near DrawFiles( long unsigned, _RECTL const near * )
 Module: TOOLBAR.obj(S:\CPP\DU-OS2\EXPLORER\TOOLBAR.CPP)
 0002:0008de08+ long unsigned near hwndToolbar
 0002:0008de0c  long unsigned near hwndPathCombo
-0001:00006690  long unsigned near RegisterToolbarClass( long unsigned )
-0001:000066b0  long unsigned near CreateToolbar( long unsigned )
-0001:00006720  void near LayoutToolbar( long unsigned )
+0001:00006670  long unsigned near RegisterToolbarClass( long unsigned )
+0001:00006690  long unsigned near CreateToolbar( long unsigned )
+0001:00006700  void near LayoutToolbar( long unsigned )
 Module: STATBAR.obj(S:\CPP\DU-OS2\EXPLORER\STATBAR.CPP)
-0001:00006f70  long unsigned near RegisterStatusBarClass( long unsigned )
-0001:00006f90  long unsigned near CreateStatusBar( long unsigned )
-0001:00006fd0  void near LayoutStatusBar( long unsigned )
-0001:00007020  void near UpdateStatusBar( char )
-0001:00007210  void near ClearStatusBar()
-0001:00007250  void near UpdateStatusSelection()
+0001:00006f50  long unsigned near RegisterStatusBarClass( long unsigned )
+0001:00006f70  long unsigned near CreateStatusBar( long unsigned )
+0001:00006fb0  void near LayoutStatusBar( long unsigned )
+0001:00007000  void near UpdateStatusBar( char )
+0001:000071f0  void near ClearStatusBar()
+0001:00007230  void near UpdateStatusSelection()
 0002:0008de24+ long unsigned near hwndStatusBar
 Module: SEARCH.obj(S:\CPP\DU-OS2\EXPLORER\SEARCH.CPP)
 0002:0008de30+ long unsigned near hwndSearchFrame
-0001:000073b0  long unsigned near SearchBusy()
-0001:00007400  long unsigned near SearchShutdown()
-0001:00008410  long unsigned near RegisterSearchClass( long unsigned )
-0001:00008430  long unsigned near OpenSearchWindow( long unsigned )
+0001:00007390  long unsigned near SearchBusy()
+0001:000073e0  long unsigned near SearchShutdown()
+0001:000083f0  long unsigned near RegisterSearchClass( long unsigned )
+0001:00008410  long unsigned near OpenSearchWindow( long unsigned )
 Module: FILEOPS.obj(S:\CPP\DU-OS2\EXPLORER\FILEOPS.CPP)
-0001:000084c0  long unsigned near IsExecFile( char const near * )
-0001:00008730  long unsigned near FileOpsBusy()
-0001:000087a0+ void near * near CopyMoveDlgProc( long unsigned, long unsigned, void near *, void near * )
-0001:00008860  void near FileOpsOnTimer( long unsigned )
-0001:00008af0+ void near * near OverwriteDlgProc( long unsigned, long unsigned, void near *, void near * )
-0001:00008bf0* void near FileOpsOnAsk( long unsigned, long unsigned )
-0001:0000a140  long unsigned near LaunchProgram( long unsigned, char const near *, char const near * )
-0001:0000a1a0  long unsigned near HasAssociation( char const near * )
-0001:0000a1c0  void near OpenFileItem( long unsigned, int )
-0001:0000a430+ void near * near NewDirDlgProc( long unsigned, long unsigned, void near *, void near * )
-0001:0000a4b0  void near DoNewDir( long unsigned )
-0001:0000a5c0+ void near * near RenameDlgProc( long unsigned, long unsigned, void near *, void near * )
-0001:0000a690  void near DoRename( long unsigned, int )
-0001:0000a850  void near DoDelete( long unsigned, int )
-0001:0000a920  void near DoDeleteSelected( long unsigned )
-0001:0000aaf0  _EXPPATHLIST near * near BuildPathList( int, long unsigned )
-0001:0000ad30  void near DoClipboardOp( long unsigned, int, long unsigned )
-0001:0000ada0  void near DoClipboardOpSelected( long unsigned, long unsigned )
-0001:0000c6b0* void near FileOpsOnDone( long unsigned, long unsigned )
-0001:0000c800  long unsigned near FileOpsShutdown()
-0001:0000c850  void near DoPasteFromList( long unsigned, _EXPPATHLIST const near *, long unsigned, char const near * )
-0001:0000c910  void near DoPaste( long unsigned )
+0001:000084a0  long unsigned near IsExecFile( char const near * )
+0001:00008710  long unsigned near FileOpsBusy()
+0001:00008780+ void near * near CopyMoveDlgProc( long unsigned, long unsigned, void near *, void near * )
+0001:00008840  void near FileOpsOnTimer( long unsigned )
+0001:00008ad0+ void near * near OverwriteDlgProc( long unsigned, long unsigned, void near *, void near * )
+0001:00008bd0* void near FileOpsOnAsk( long unsigned, long unsigned )
+0001:0000a120  long unsigned near LaunchProgram( long unsigned, char const near *, char const near * )
+0001:0000a180  long unsigned near HasAssociation( char const near * )
+0001:0000a1a0  void near OpenFileItem( long unsigned, int )
+0001:0000a410+ void near * near NewDirDlgProc( long unsigned, long unsigned, void near *, void near * )
+0001:0000a490  void near DoNewDir( long unsigned )
+0001:0000a5a0+ void near * near RenameDlgProc( long unsigned, long unsigned, void near *, void near * )
+0001:0000a670  void near DoRename( long unsigned, int )
+0001:0000a830  void near DoDelete( long unsigned, int )
+0001:0000a900  void near DoDeleteSelected( long unsigned )
+0001:0000aad0  _EXPPATHLIST near * near BuildPathList( int, long unsigned )
+0001:0000ad10  void near DoClipboardOp( long unsigned, int, long unsigned )
+0001:0000ad80  void near DoClipboardOpSelected( long unsigned, long unsigned )
+0001:0000c690* void near FileOpsOnDone( long unsigned, long unsigned )
+0001:0000c7e0  long unsigned near FileOpsShutdown()
+0001:0000c830  void near DoPasteFromList( long unsigned, _EXPPATHLIST const near *, long unsigned, char const near * )
+0001:0000c8f0  void near DoPaste( long unsigned )
 Module: PROPS.obj(S:\CPP\DU-OS2\EXPLORER\PROPS.CPP)
-0001:0000cb60+ void near FormatDateTime( _FDATE, _FTIME, char near * )
-0001:0000cfa0+ void near * near FilePropsDlgProc( long unsigned, long unsigned, void near *, void near * )
-0001:0000d1d0* void near DoFileProperties( long unsigned, int )
-0001:0000d3c0+ void near * near DirPropsDlgProc( long unsigned, long unsigned, void near *, void near * )
-0001:0000d4f0* void near DoDirProperties( long unsigned, int )
-0001:0000d650  void near DoProperties( long unsigned, int )
-0001:0000d9c0+ void near * near DrivePropsDlgProc( long unsigned, long unsigned, void near *, void near * )
-0001:0000dab0  void near DoDriveProperties( long unsigned, int )
+0001:0000cb40+ void near FormatDateTime( _FDATE, _FTIME, char near * )
+0001:0000cf80+ void near * near FilePropsDlgProc( long unsigned, long unsigned, void near *, void near * )
+0001:0000d1b0* void near DoFileProperties( long unsigned, int )
+0001:0000d3a0+ void near * near DirPropsDlgProc( long unsigned, long unsigned, void near *, void near * )
+0001:0000d4d0* void near DoDirProperties( long unsigned, int )
+0001:0000d630  void near DoProperties( long unsigned, int )
+0001:0000d9a0+ void near * near DrivePropsDlgProc( long unsigned, long unsigned, void near *, void near * )
+0001:0000da90  void near DoDriveProperties( long unsigned, int )
 Module: NETWORK.obj(S:\CPP\DU-OS2\EXPLORER\NETWORK.CPP)
-0001:0000dd80  long unsigned near IsNetworkPresent()
-0001:0000e380  void near ReconnectNetDrives( long unsigned )
-0001:0000fbc0  void near OpenConnectNetDrive( long unsigned )
-0001:0000fbe0  void near OpenDisconnectNetDrive( long unsigned )
-0001:0000fc00  void near DisconnectNetDriveDirect( long unsigned, char )
+0001:0000dd60  long unsigned near IsNetworkPresent()
+0001:0000e360  void near ReconnectNetDrives( long unsigned )
+0001:0000fba0  void near OpenConnectNetDrive( long unsigned )
+0001:0000fbc0  void near OpenDisconnectNetDrive( long unsigned )
+0001:0000fbe0  void near DisconnectNetDriveDirect( long unsigned, char )
 Module: PMWORKER.obj(S:\CPP\DU-OS2\COMMON\PMWORKER.C)
-0001:0000fc60  PmWorkerInit_
-0001:0000fce0  PmWorkerStart_
-0001:0000fd40  PmWorkerIsBusy_
-0001:0000fd50  PmWorkerRequestCancel_
-0001:0000fd60  PmWorkerPollDone_
-0001:0000fda0  PmWorkerPollAsk_
-0001:0000fdd0  PmWorkerWait_
-0001:0000fe20  PmWorkerCancelled_
-0001:0000fe30  PmWorkerAsk_
-0001:0000fed0  PmWorkerAnswer_
-0001:0000fef0  PmWorkerEnd_
+0001:0000fc40  PmWorkerInit_
+0001:0000fcc0  PmWorkerStart_
+0001:0000fd20  PmWorkerIsBusy_
+0001:0000fd30  PmWorkerRequestCancel_
+0001:0000fd40  PmWorkerPollDone_
+0001:0000fd80  PmWorkerPollAsk_
+0001:0000fdb0  PmWorkerWait_
+0001:0000fe00  PmWorkerCancelled_
+0001:0000fe10  PmWorkerAsk_
+0001:0000feb0  PmWorkerAnswer_
+0001:0000fed0  PmWorkerEnd_
 Module: C:\WATCOM/lib386/os2\clib3r.lib(sprintf.c)
-0001:0000ff40  sprintf_
+0001:0000ff20  sprintf_
 Module: C:\WATCOM/lib386/os2\clib3r.lib(memset.c)
-0001:0000ff70  memset_
+0001:0000ff50  memset_
 Module: C:\WATCOM/lib386/os2\clib3r.lib(strncpy.c)
-0001:0000ff90  strncpy_
+0001:0000ff70  strncpy_
 Module: C:\WATCOM/lib386/os2\clib3r.lib(_strcmp)
-0001:0000ffd0  strcmp_
+0001:0000ffb0  strcmp_
 Module: C:\WATCOM/lib386/os2\clib3r.lib(cstart)
-0001:0001010e  _cstart_
+0001:000100ee  _cstart_
 Module: C:\WATCOM/lib386/os2\clib3r.lib(imthread.c)
 0002:00001548  __imthread
 Module: C:\WATCOM/lib386/os2\clib3r.lib(argcv.c)
@@ -204,25 +204,25 @@ Module: C:\WATCOM/lib386/os2\plbxmt3r.lib(cppdata.cpp)
 0002:00097170  __wint_thread_data_offset
 0002:00097174  __compiled_under_OS2
 Module: C:\WATCOM/lib386/os2\clib3r.lib(stricmp.c)
-0001:000101a0  stricmp_
+0001:00010180  stricmp_
 Module: C:\WATCOM/lib386/os2\clib3r.lib(i8m)
-0001:000101dc* __I8M
-0001:000101dc  __U8M
+0001:000101bc* __I8M
+0001:000101bc  __U8M
 Module: C:\WATCOM/lib386/os2\clib3r.lib(i8d)
-0001:000101f8* __I8D
-0001:0001024d  __U8D
+0001:000101d8* __I8D
+0001:0001022d  __U8D
 Module: C:\WATCOM/lib386/os2\clib3r.lib(register.c)
-0001:000102f0  __initthread_
-0001:00010300  _beginthread_
-0001:00010310  _endthread_
-0001:00010320* __RegisterThreadData_
+0001:000102d0  __initthread_
+0001:000102e0  _beginthread_
+0001:000102f0  _endthread_
+0001:00010300* __RegisterThreadData_
 Module: C:\WATCOM/lib386/os2\clib3r.lib(vsprintf.c)
-0001:00010390  vsprintf_
+0001:00010370  vsprintf_
 Module: C:\WATCOM/lib386/os2\clib3r.lib(__stos)
-0001:000103b0  __STOSB
-0001:000103e7* __STOSD
+0001:00010390  __STOSB
+0001:000103c7* __STOSD
 Module: C:\WATCOM/lib386/os2\clib3r.lib(main2o32.c)
-0001:00010460  __OS2Main
+0001:00010440  __OS2Main
 Module: C:\WATCOM/lib386/os2\clib3r.lib(segdefns)
 0001:00000003  ___begtext
 0002:00000000* __nullarea
@@ -231,36 +231,36 @@ Module: C:\WATCOM/lib386/os2\clib3r.lib(segdefns)
 0002:0000156c  __Start_YI
 0002:00001578  __End_YI
 Module: C:\WATCOM/lib386/os2\clib3r.lib(trdalloc.c)
-0001:000104d0  __InitThreadProcessing_
-0001:000104f0  __FiniThreadProcessing_
+0001:000104b0  __InitThreadProcessing_
+0001:000104d0  __FiniThreadProcessing_
 0002:00097178  ___ThreadData
 Module: C:\WATCOM/lib386/os2\clib3r.lib(mthread.c)
-0001:00010590+ __CloseSemaphore_
-0001:00010600+ __AccessIOB_
-0001:00010610+ __ReleaseIOB_
-0001:00010620+ __AccessFileH_
-0001:00010630+ __ReleaseFileH_
-0001:00010640+ __AccessNHeap_
-0001:00010650+ __ReleaseNHeap_
-0001:00010660+ __AccessFHeap_
-0001:00010670+ __ReleaseFHeap_
-0001:00010680+ __AccessTDList_
-0001:00010690+ __AccessSemaphore_
-0001:000106f0+ __ReleaseTDList_
-0001:00010700+ __ReleaseSemaphore_
-0001:00010730+ __MultipleThread_
-0001:00010770  __AllocInitThreadData_
-0001:000107c0* __FreeInitThreadData_
-0001:000107d0  __OS2AddThread_
-0001:00010840  __OS2RemoveThread_
-0001:00010890  __InitMultipleThread_
+0001:00010570+ __CloseSemaphore_
+0001:000105e0+ __AccessIOB_
+0001:000105f0+ __ReleaseIOB_
+0001:00010600+ __AccessFileH_
+0001:00010610+ __ReleaseFileH_
+0001:00010620+ __AccessNHeap_
+0001:00010630+ __ReleaseNHeap_
+0001:00010640+ __AccessFHeap_
+0001:00010650+ __ReleaseFHeap_
+0001:00010660+ __AccessTDList_
+0001:00010670+ __AccessSemaphore_
+0001:000106d0+ __ReleaseTDList_
+0001:000106e0+ __ReleaseSemaphore_
+0001:00010710+ __MultipleThread_
+0001:00010750  __AllocInitThreadData_
+0001:000107a0* __FreeInitThreadData_
+0001:000107b0  __OS2AddThread_
+0001:00010820  __OS2RemoveThread_
+0001:00010870  __InitMultipleThread_
 0002:00001474+ ___AccessSema4
 0002:00001478+ ___ReleaseSema4
 0002:0000147c+ ___CloseSema4
 Module: C:\WATCOM/lib386/os2\clib3r.lib(initargv.c)
-0001:00010a20  __Init_Argv_
-0001:00010a70+ _getargv_
-0001:00010c10  __Fini_Argv_
+0001:00010a00  __Init_Argv_
+0001:00010a50+ _getargv_
+0001:00010bf0  __Fini_Argv_
 Module: C:\WATCOM/lib386/os2\clib3r.lib(maino32.c)
 0002:00001480  ___FirstThreadData
 0002:00001484  ___GetThreadPtr
@@ -272,13 +272,13 @@ Module: C:\WATCOM/lib386/os2\clib3r.lib(maino32.c)
 0002:0000149c  __AccessFHeap
 0002:000014a0  __ReleaseNHeap
 0002:000014a4  __ReleaseFHeap
-0001:00010c24  __threadstack_
-0001:00010c2b  __threadid_
-0001:00010c32  __OS2MainInit_
-0001:00010ca1+ __OS2Init_
-0001:00010cdf* __OS2Fini_
-0001:00010ce7* __shutdown_stack_checking_
-0001:00010cfc  __exit_
+0001:00010c04  __threadstack_
+0001:00010c0b  __threadid_
+0001:00010c12  __OS2MainInit_
+0001:00010c81+ __OS2Init_
+0001:00010cbf* __OS2Fini_
+0001:00010cc7* __shutdown_stack_checking_
+0001:00010cdc  __exit_
 0002:000014a8  __AccessTDList
 0002:000014ac  __ReleaseTDList
 0002:000014b0  ___sig_init_rtn
@@ -288,48 +288,48 @@ Module: C:\WATCOM/lib386/os2\clib3r.lib(maino32.c)
 0002:000972d0  ___Is_DLL
 0002:000972d4+ ___saved_CS
 Module: C:\WATCOM/lib386/os2\plbxmt3r.lib(thrddata.cpp)
-0001:00010d40  __wcpp_4_multi_thread_init__
+0001:00010d20  __wcpp_4_multi_thread_init__
 Module: C:\WATCOM/lib386/os2\clib3r.lib(thredo32.c)
-0001:00010df0  __CBeginThread_
-0001:00010e90  __CEndThread_
+0001:00010dd0  __CBeginThread_
+0001:00010e70  __CEndThread_
 Module: C:\WATCOM/lib386/os2\clib3r.lib(prtf.c)
-0001:00010eb0  __prtf_
+0001:00010e90  __prtf_
 Module: C:\WATCOM/lib386/os2\clib3r.lib(initrtns.c)
-0001:00011b90  __InitRtns
-0001:00011be0  __FiniRtns
+0001:00011b70  __InitRtns
+0001:00011bc0  __FiniRtns
 Module: C:\WATCOM/lib386/os2\clib3r.lib(mthrdini.c)
-0001:00011c40  __InitThreadData_
+0001:00011c20  __InitThreadData_
 0002:000014c0  ___ThreadDataSize
 Module: C:\WATCOM/lib386/os2\clib3r.lib(cmain386.c)
-0001:00011c60  __CMain
+0001:00011c40  __CMain
 Module: C:\WATCOM/lib386/os2\clib3r.lib(dosseg)
 0000:00001234  __DOSseg__
 Module: C:\WATCOM/lib386/os2\clib3r.lib(thrdmax.c)
-0001:00011ca0  __GETMAXTHREADS
+0001:00011c80  __GETMAXTHREADS
 Module: C:\WATCOM/lib386/os2\clib3r.lib(maxthrds.c)
 0002:000014c4  ___MaxThreads
 Module: C:\WATCOM/lib386/os2\clib3r.lib(calloc.c)
-0001:00011cb0  calloc_
+0001:00011c90  calloc_
 Module: C:\WATCOM/lib386/os2\clib3r.lib(nfree.c)
-0001:00011cd0  _nfree_
-0001:00011cd0  free_
+0001:00011cb0  _nfree_
+0001:00011cb0  free_
 0002:000973d8  ___MiniHeapFreeRover
 Module: C:\WATCOM/lib386/os2\clib3r.lib(trdlist.c)
-0001:00011e30  __GetThreadData_
-0001:00011f40  __ReallocThreadData_
-0001:000120b0  __AddThreadData_
-0001:00012130  __RemoveThreadData_
-0001:00012190  __ResizeThreadDataList_
-0001:000121e0  __FreeThreadDataList_
-0001:00012210* __ActiveThreads_
+0001:00011e10  __GetThreadData_
+0001:00011f20  __ReallocThreadData_
+0001:00012090  __AddThreadData_
+0001:00012110  __RemoveThreadData_
+0001:00012170  __ResizeThreadDataList_
+0001:000121c0  __FreeThreadDataList_
+0001:000121f0* __ActiveThreads_
 Module: C:\WATCOM/lib386/os2\clib3r.lib(xmsgo32.c)
-0001:00012230+ __exit_with_msg_
-0001:00012280  __fatal_runtime_error_
+0001:00012210+ __exit_with_msg_
+0001:00012260  __fatal_runtime_error_
 Module: C:\WATCOM/lib386/os2\clib3r.lib(nheapmin.c)
-0001:000122a0  _nheapshrink_
-0001:000122a0* _nheapmin_
-0001:000122a0* _heapmin_
-0001:000122a0  _heapshrink_
+0001:00012280  _nheapshrink_
+0001:00012280* _nheapmin_
+0001:00012280* _heapmin_
+0001:00012280  _heapshrink_
 Module: C:\WATCOM/lib386/os2\clib3r.lib(crwdata)
 0002:0000150c  __osmajor
 0002:0000150d  __osminor
@@ -358,60 +358,60 @@ Module: C:\WATCOM/lib386/os2\clib3r.lib(___argc.c)
 0002:000973e4  ____Argc
 0002:000973e8  ____Argv
 Module: C:\WATCOM/lib386/os2\clib3r.lib(nmalloc.c)
-0001:00012390  _nmalloc_
-0001:00012390  malloc_
+0001:00012370  _nmalloc_
+0001:00012370  malloc_
 0002:00001514  ___nheapbeg
 0002:00001518  ___MiniHeapRover
 0002:0000151c  ___LargestSizeB4MiniHeapRover
 Module: C:\WATCOM/lib386/os2\clib3r.lib(cinit.c)
-0001:00012490  __CommonInit_
+0001:00012470  __CommonInit_
 0002:000973ec  ___hmodule
 Module: C:\WATCOM/lib386/os2\clib3r.lib(regdata.c)
-0001:000124a0  __RegisterThreadDataSize_
+0001:00012480  __RegisterThreadDataSize_
 Module: C:\WATCOM/lib386/os2\clib3r.lib(chk8087.c)
-0001:000124d0  _fpreset_
-0001:000124f0* __init_8087_
-0001:00012500  __chk8087_
+0001:000124b0  _fpreset_
+0001:000124d0* __init_8087_
+0001:000124e0  __chk8087_
 Module: C:\WATCOM/lib386/os2\clib3r.lib(wctomb.c)
-0001:00012550  wctomb_
+0001:00012530  wctomb_
 Module: C:\WATCOM/lib386/os2\clib3r.lib(itoa.c)
-0001:00012580+ utoa_
-0001:000125d0  itoa_
+0001:00012560+ utoa_
+0001:000125b0  itoa_
 Module: C:\WATCOM/lib386/os2\clib3r.lib(strupr.c)
-0001:00012600  strupr_
+0001:000125e0  strupr_
 Module: C:\WATCOM/lib386/os2\clib3r.lib(noefgfmt.c)
 0002:00001520  ___EFG_printf
 0002:00001524* ___EFG_scanf
 Module: C:\WATCOM/lib386/os2\clib3r.lib(lltoa.c)
-0001:00012670  ulltoa_
-0001:000126e0* lltoa_
+0001:00012650  ulltoa_
+0001:000126c0* lltoa_
 Module: C:\WATCOM/lib386/os2\clib3r.lib(ltoa.c)
-0001:00012710  ultoa_
-0001:00012760* ltoa_
+0001:000126f0  ultoa_
+0001:00012740* ltoa_
 Module: C:\WATCOM/lib386/os2\clib3r.lib(mbisdbcs.c)
 0002:000973f0  ___IsDBCS
 Module: C:\WATCOM/lib386/os2\clib3r.lib(mbislead.c)
-0001:00012790* _ismbblead_
+0001:00012770* _ismbblead_
 0002:000973f4  ___MBCSIsTable
 Module: C:\WATCOM/lib386/os2\clib3r.lib(exit.c)
-0001:000127a7+ __null_int23_exit_
-0001:000127a8  exit_
-0001:000127f8* _exit_
+0001:00012787+ __null_int23_exit_
+0001:00012788  exit_
+0001:000127d8* _exit_
 0002:00001528+ ___int23_exit
 0002:0000152c+ ___FPE_handler_exit
 Module: C:\WATCOM/lib386/os2\clib3r.lib(mem.c)
-0001:00012810  __MemAllocator
-0001:000128c0  __MemFree
+0001:000127f0  __MemAllocator
+0001:000128a0  __MemFree
 Module: C:\WATCOM/lib386/os2\clib3r.lib(nrealloc.c)
-0001:00012a00* _nrealloc_
-0001:00012a00  realloc_
+0001:000129e0* _nrealloc_
+0001:000129e0  realloc_
 Module: C:\WATCOM/lib386/os2\clib3r.lib(enterdb.c)
-0001:00012a80  __EnterWVIDEO_
+0001:00012a60  __EnterWVIDEO_
 0002:00001530+ ___WD_Present
 Module: C:\WATCOM/lib386/os2\clib3r.lib(nmemneed.c)
-0001:00012ab0  __nmemneed_
+0001:00012a90  __nmemneed_
 Module: C:\WATCOM/lib386/os2\clib3r.lib(grownear.c)
-0001:00012c20  __ExpandDGROUP_
+0001:00012c00  __ExpandDGROUP_
 Module: C:\WATCOM/lib386/os2\clib3r.lib(amblksiz.c)
 0002:00001534  __amblksiz
 Module: C:\WATCOM/lib386/os2\clib3r.lib(_8087)
@@ -420,21 +420,21 @@ Module: C:\WATCOM/lib386/os2\clib3r.lib(_8087)
 Module: C:\WATCOM/lib386/os2\clib3r.lib(8087cw.c)
 0002:0000153c  __8087cw
 Module: C:\WATCOM/lib386/os2\clib3r.lib(init8087)
-0001:00012c40  __x87id
+0001:00012c20  __x87id
 Module: C:\WATCOM/lib386/os2\clib3r.lib(alphabet.c)
 0002:00000ff8  ___Alphabet
 Module: C:\WATCOM/lib386/os2\clib3r.lib(mbinit.c)
-0001:00012cba  __mbinit_
+0001:00012c9a  __mbinit_
 0002:00001540+ ___MBCodePage
 Module: C:\WATCOM/lib386/os2\clib3r.lib(nmsize.c)
-0001:00012dc0  _nmsize_
-0001:00012dc0* _msize_
+0001:00012da0  _nmsize_
+0001:00012da0* _msize_
 Module: C:\WATCOM/lib386/os2\clib3r.lib(nexpand.c)
-0001:00012dd0  _nexpand_
-0001:00012dd0* _expand_
-0001:00012e10+ __HeapManager_expand_
+0001:00012db0  _nexpand_
+0001:00012db0* _expand_
+0001:00012df0+ __HeapManager_expand_
 Module: C:\WATCOM/lib386/os2\clib3r.lib(heapen.c)
-0001:00012fd0* _heapenable_
+0001:00012fb0* _heapenable_
 0002:00001544  ___heap_enabled
 
 
@@ -591,6 +591,6 @@ C:\WATCOM/lib386/os2\os2386.lib
                         +-----------------------+
 
 Stack size:  00040000 (262144.)
-Memory size:  000ea4f1 (959729.)
-Entry point address: 0001:0001010e
-Link time: 00:00.81
+Memory size:  000ea4d1 (959697.)
+Entry point address: 0001:000100ee
+Link time: 00:00.25

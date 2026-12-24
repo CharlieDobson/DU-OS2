@@ -570,11 +570,6 @@ MRESULT EXPENTRY ClientWndProc( HWND hwnd, ULONG msg, MPARAM mp1, MPARAM mp2 )
             WinDlgBox( HWND_DESKTOP, hwnd, AboutDlgProc,
                        NULLHANDLE, IDD_ABOUT, NULL );
             return (MRESULT)FALSE;
-
-        case IDM_HELP_SUPPORT:      // OK-only, so About's procedure serves
-            WinDlgBox( HWND_DESKTOP, hwnd, AboutDlgProc,
-                       NULLHANDLE, IDD_SUPPORT, NULL );
-            return (MRESULT)FALSE;
         }
         break;
     }
@@ -616,7 +611,7 @@ MRESULT EXPENTRY ClientWndProc( HWND hwnd, ULONG msg, MPARAM mp1, MPARAM mp2 )
 }
 
 /* ==========================================================================
- * AboutDlgProc - About and Support, both OK-only
+ * AboutDlgProc - the About box, OK-only
  * ==========================================================================*/
 
 MRESULT EXPENTRY AboutDlgProc( HWND hwndDlg, ULONG msg, MPARAM mp1, MPARAM mp2 )
