@@ -133,7 +133,7 @@ rem --------------------------------------------------------------------------
 echo Linking...
 wlink sys os2v2_pm name XARCHIVE.EXE ^
   option quiet option map option stack=%STACK% ^
-  option description 'XArchive - Dobson Utilities' ^
+  option description '@#Charlie Dobson:1.1#@XArchive - Dobson Utilities' ^
   file PMMAIN.obj,OS2PLAT.obj,COMPAT.obj,ARCFILE.obj,ARCPREF.obj,SZARC.obj,ZIPARC.obj, ^
        RARARC.obj,RAR3DEC.obj,RAR5ARC.obj,RARCOMN.obj,DISKARC.obj,LZMADEC.obj,CRC32.obj, ^
        ARCCRYP.obj,AES.obj,SHA.obj,VOLIO.obj,NUMFMT.obj, ^

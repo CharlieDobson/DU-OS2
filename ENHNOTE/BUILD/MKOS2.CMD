@@ -107,7 +107,7 @@ rem --------------------------------------------------------------------------
 echo Linking...
 wlink sys os2v2_pm name ENHNOTE.EXE ^
   option quiet option map option stack=%STACK% ^
-  option description 'Enhanced Notepad - Dobson Utilities' ^
+  option description '@#Charlie Dobson:1.1#@Enhanced Notepad - Dobson Utilities' ^
   file PMMAIN.obj,EDITCTL.obj,GAPBUF.obj
 if errorlevel 1 goto failed
 if not exist ENHNOTE.EXE goto failed

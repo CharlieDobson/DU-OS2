@@ -1,6 +1,6 @@
 Open Watcom Linker Version 1.9
 Portions Copyright (c) 1985-2002 Sybase, Inc. All Rights Reserved.
-Created on:       26/12/22 17:36:37
+Created on:       26/12/24 22:51:46
 Executable Image: ENHNOTE.EXE
 creating an OS/2 32-bit Presentation Manager executable
 
@@ -381,4 +381,4 @@ C:\WATCOM/lib386/os2\os2386.lib
 Stack size:  00040000 (262144.)
 Memory size:  000477d6 (292822.)
 Entry point address: 0001:00004fa8
-Link time: 00:00.62
+Link time: 00:00.32

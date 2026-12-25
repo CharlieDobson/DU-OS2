@@ -122,7 +122,7 @@ rem --------------------------------------------------------------------------
 echo Linking...
 wlink sys os2v2_pm name EXPLORER.EXE ^
   option quiet option map option stack=%STACK% ^
-  option description 'Explorer - Dobson Utilities file manager' ^
+  option description '@#Charlie Dobson:1.1#@Explorer - Dobson Utilities file manager' ^
   file PMMAIN.obj,DRIVES.obj,DIRVIEW.obj,PAINT.obj,TOOLBAR.obj,STATBAR.obj ^
   file SEARCH.obj,FILEOPS.obj,PROPS.obj,NETWORK.obj,PMWORKER.obj
 if errorlevel 1 goto failed

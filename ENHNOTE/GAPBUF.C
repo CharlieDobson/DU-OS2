@@ -19,6 +19,12 @@
  * typing (which only slides gapStart) leaves every line entry
  * untouched; only the gap-relocation and newline paths adjust them.
  *
+ * A line that starts exactly at gapStart is stored as raw == gapStart,
+ * never as gapEnd.  Its '\n' lies before the gap, so text inserted at
+ * the gap lands inside that line and a delete at the gap leaves the
+ * line's start where it is.  AdjustLineRange keeps this rule each
+ * time bytes move across the gap.
+ *
  * Memory is a flat malloc'd char*.  File I/O is DosOpen / DosRead /
  * DosWrite / DosSetFilePtr; line endings are normalized CRLF -> LF on
  * load and expanded LF -> CRLF on save, which is what OS/2 text files
@@ -100,17 +106,23 @@ static LONG LowerBoundRaw(TEXTBUF *tb, ULONG raw)
     return res;
 }
 
-/* Add delta to every line entry whose raw offset is in [rawLo, rawHi).
+/* Add delta to the line entries carried along when the raw bytes
+   [rawLo, rawHi) move.  A line starts on the byte after its '\n', so
+   the starts that travel with those bytes are the ones in
+   (rawLo, rawHi]: a start at rawLo follows a '\n' outside the block
+   and stays put; a start at rawHi follows the block's last '\n' and
+   moves with it.  Getting this backward leaves a line that starts at
+   the gap on the gap's far edge, where the next insert or delete at
+   the gap misplaces it.
    Entries are ascending in raw, so we bsearch the low bound and walk
    only the affected slice. */
-static void AdjustLineRange(TEXTBUF *tb, ULONG rawLo, ULONG rawHi, LONG delta)
+static void AdjustLineRange( TEXTBUF *tb, ULONG rawLo, ULONG rawHi, LONG delta )
 {
-    LONG i = LowerBoundRaw(tb, rawLo);
-    for (; i < tb->nLines; i++)
-    {
+    LONG i = LowerBoundRaw( tb, rawLo + 1 );
+    for ( ; i < tb->nLines; i++ ) {
         ULONG r = tb->pLines[i];
-        if (r >= rawHi) break;
-        tb->pLines[i] = (ULONG)((LONG)r + delta);
+        if ( r > rawHi ) break;
+        tb->pLines[i] = (ULONG)( (LONG)r + delta );
     }
 }
 

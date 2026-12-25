@@ -108,7 +108,7 @@ rem --------------------------------------------------------------------------
 echo Linking...
 wlink sys os2v2_pm name REVEAL.EXE ^
   option quiet option map option stack=%STACK% ^
-  option description 'Reveal - Dobson Utilities system information' ^
+  option description '@#Charlie Dobson:1.1#@Reveal - Dobson Utilities system information' ^
   file PMMAIN.obj,PMPANE.obj,PMDATA.obj,LOWMEM.obj ^
   file PROCESSR.obj,ROMSRCHR.obj,BENCHMRK.obj,PMWORKER.obj
 if errorlevel 1 goto failed

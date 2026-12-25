@@ -123,7 +123,7 @@ rem --------------------------------------------------------------------------
 echo Linking...
 wlink sys os2v2_pm name DISKSTAT.EXE ^
   option quiet option map option stack=%STACK% ^
-  option description 'Disk Statistics - Dobson Utilities disk statistics' ^
+  option description '@#Charlie Dobson:1.1#@Disk Statistics - Dobson Utilities disk statistics' ^
   file PMMAIN.obj,DRAW.obj,SCAN.obj,PMWORKER.obj
 if errorlevel 1 goto failed
 if not exist DISKSTAT.EXE goto failed
